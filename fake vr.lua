@@ -15,16 +15,14 @@ local camera = Workspace.CurrentCamera
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-	Name = "NexusVR Mobile Simple",
+	Name = "NexusVR Mobile",
 	Icon = 0,
-	LoadingTitle = "NexusVR Mobile",
-	LoadingSubtitle = "Scan unique du jeu...",
+	LoadingTitle = "NexusVR Loader",
+	LoadingSubtitle = "Scan du jeu en cours...",
 	Theme = "Default",
 	DisableRayfieldPrompts = true,
 	DisableBuildWarnings = true,
-	ConfigurationSaving = {
-		Enabled = false,
-	},
+	ConfigurationSaving = { Enabled = false },
 })
 
 local function notifyRayfield(title, content, duration)
@@ -36,7 +34,7 @@ local function notifyRayfield(title, content, duration)
 end
 
 -- ==========================================
--- Scan unique partout dans le jeu
+-- Scan unique souple (insensible a la casse)
 -- ==========================================
 local function scanGameOnce()
 	local nexusModel = nil
@@ -44,40 +42,48 @@ local function scanGameOnce()
 	local replicationRemote = nil
 
 	for _, obj in ipairs(game:GetDescendants()) do
-		if not nexusModel and obj.Name == "NexusVRCharacterModel" then
+		local lowerName = string.lower(obj.Name)
+		if not nexusModel and string.find(lowerName, "nexusvr", 1, true) then
 			nexusModel = obj
 		end
 		if obj:IsA("RemoteEvent") then
-			if not updateRemote and obj.Name == "UpdateInputs" then
+			if not updateRemote and string.find(lowerName, "updateinput", 1, true) then
 				updateRemote = obj
-			elseif not replicationRemote and obj.Name == "ReplicationReady" then
+			elseif not replicationRemote and string.find(lowerName, "replicationready", 1, true) then
 				replicationRemote = obj
 			end
 		end
-		if nexusModel and updateRemote and replicationRemote then
-			break
-		end
 	end
 
-	local vrAvailable = (nexusModel ~= nil) and (updateRemote ~= nil) and (replicationRemote ~= nil)
+	-- On autorise l'envoi des que updateRemote existe
+	local vrAvailable = (updateRemote ~= nil)
 	return vrAvailable, nexusModel, updateRemote, replicationRemote
 end
 
-local isVRAvailable, _, updateInputsRemote, replicationReadyRemote = scanGameOnce()
+local isVRAvailable, nexusFound, updateInputsRemote, replicationReadyRemote = scanGameOnce()
 
-if isVRAvailable then
-	notifyRayfield("NexusVR", "VR detectee sur ce jeu.", 4)
+local function triggerReplicationReady()
 	if replicationReadyRemote then
 		pcall(function()
 			replicationReadyRemote:FireServer()
 		end)
 	end
-else
-	notifyRayfield("NexusVR", "pas de VR sur ce jeux (apercu local uniquement)", 5)
 end
 
+if isVRAvailable then
+	notifyRayfield("NexusVR", "Remote trouve ! Envoi actif vers le serveur.", 5)
+	triggerReplicationReady()
+else
+	notifyRayfield("NexusVR", "Aucun remote UpdateInputs trouve sur ce jeu.", 5)
+end
+
+player.CharacterAdded:Connect(function()
+	task.wait(0.5)
+	triggerReplicationReady()
+end)
+
 -- ==========================================
--- Etats & Poses rapides
+-- Etats & Configuration
 -- ==========================================
 local leftJoyMove = Vector2.new(0, 0)
 local rightJoyMove = Vector2.new(0, 0)
@@ -100,7 +106,7 @@ local leftHandCF = CFrame.new()
 local rightHandCF = CFrame.new()
 
 -- ==========================================
--- GUI Tactile simplifiee
+-- GUI Tactile
 -- ==========================================
 local parentGui
 local okCore, coreGui = pcall(function()
@@ -114,12 +120,12 @@ else
 	parentGui = player:WaitForChild("PlayerGui")
 end
 
-if parentGui:FindFirstChild("NexusVR_Mobile_Simple") then
-	parentGui["NexusVR_Mobile_Simple"]:Destroy()
+if parentGui:FindFirstChild("NexusVR_Mobile_UI") then
+	parentGui["NexusVR_Mobile_UI"]:Destroy()
 end
 
 local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "NexusVR_Mobile_Simple"
+screenGui.Name = "NexusVR_Mobile_UI"
 screenGui.ResetOnSpawn = false
 screenGui.DisplayOrder = 99999
 screenGui.IgnoreGuiInset = true
@@ -280,16 +286,18 @@ local function createArmPad(name, anchor, pos, color, isRight)
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
-		if dragging and (input == activeInput or input.UserInputType == Enum.UserInputType.MouseButton1) then
-			dragging = false
-			activeInput = nil
-			thumb.Position = UDim2.new(0.5, -thumb.AbsoluteSize.X / 2, 0.5, -thumb.AbsoluteSize.Y / 2)
-			if isRight then
-				rightDragging = false
-				rightJoyMove = Vector2.new(0, 0)
-			else
-				leftDragging = false
-				leftJoyMove = Vector2.new(0, 0)
+		if dragging and (input == activeInput or input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+			if input == activeInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+				dragging = false
+				activeInput = nil
+				thumb.Position = UDim2.new(0.5, -thumb.AbsoluteSize.X / 2, 0.5, -thumb.AbsoluteSize.Y / 2)
+				if isRight then
+					rightDragging = false
+					rightJoyMove = Vector2.new(0, 0)
+				else
+					leftDragging = false
+					leftJoyMove = Vector2.new(0, 0)
+				end
 			end
 		end
 	end)
@@ -298,7 +306,7 @@ end
 createArmPad("Left", Vector2.new(0, 1), UDim2.new(0, 16, 1, -68), Color3.fromRGB(255, 75, 75), false)
 createArmPad("Right", Vector2.new(1, 1), UDim2.new(1, -16, 1, -68), Color3.fromRGB(60, 140, 255), true)
 
--- Barre de boutons rapides en bas (facile au pouce)
+-- Barre rapide en bas
 local quickBar = Instance.new("Frame")
 quickBar.Name = "QuickActionBar"
 quickBar.Size = UDim2.new(1, -24, 0, 44)
@@ -323,7 +331,6 @@ local function makeQuickBtn(text, xPos, width, color, callback)
 	return btn
 end
 
--- Poses rapides pour bouger les bras sans galerer
 makeQuickBtn("Lever Bras", 0, 78, Color3.fromRGB(35, 95, 160), function()
 	leftJoyMove = Vector2.new(0, 0.85)
 	rightJoyMove = Vector2.new(0, 0.85)
@@ -356,9 +363,18 @@ end)
 -- Onglets Rayfield
 -- ==========================================
 local Tab = Window:CreateTab("Mobile VR", 4483362458)
-Tab:CreateSection("Etat & Ergonomie")
+Tab:CreateSection("Diagnostic & Controle")
 
-Tab:CreateLabel(isVRAvailable and "Statut : VR detectee sur ce jeu" or "Statut : pas de VR sur ce jeux")
+Tab:CreateLabel(isVRAvailable and "Remote UpdateInputs : TROUVE" or "Remote UpdateInputs : INTROUVABLE")
+Tab:CreateLabel(replicationReadyRemote and "Remote ReplicationReady : TROUVE" or "Remote ReplicationReady : ABSENT")
+
+Tab:CreateButton({
+	Name = "Renvoyer ReplicationReady",
+	Callback = function()
+		triggerReplicationReady()
+		notifyRayfield("NexusVR", "ReplicationReady envoye au serveur.", 3)
+	end,
+})
 
 Tab:CreateToggle({
 	Name = "Afficher Pads & Boutons Tactiles",
