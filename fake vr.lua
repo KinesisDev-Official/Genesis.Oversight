@@ -1,525 +1,1547 @@
--- ==========================================
--- Services
--- ==========================================
+-- R / E (maintenu) + souris : bras gauche / droit (hauteur & écart)
+-- LeftShift (maintenu) + souris Y (ou K / L maintenu) : éloigner / rapprocher les bras du corps (avec limite)
+-- I (maintenu) : zoom caméra   |   O (maintenu) : dézoom caméra
+-- F (maintenu) : plier le coude   |   Clic gauche (maintenu) : tendre les bras devant
+-- G : coup / poussée naturelle vers l'avant (avec aide sur cible proche)
+-- P (toggle) : pointer du doigt   |   B (toggle) : s'asseoir   |   T (toggle) : regarder autour
+-- H (toggle) : geste main vers la tête   |   U (toggle) : poser les bras devant soi
+-- Numpad1..9 : Câlin, Coucou, Dab, Floss, Bounce, Clap, Victoire, Danse, Flex
+-- C (toggle) + LeftAlt + souris Y : s'accroupir à la hauteur voulue (avec limite)
+-- X : tout réinitialiser   |   V : aperçu (caché par défaut)
+
+if _G.FakeVR_Cleanup then
+	pcall(_G.FakeVR_Cleanup)
+end
+
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
-local camera = Workspace.CurrentCamera
+local active = true
+local connections = {}
 
--- ==========================================
--- Chargement Rayfield
--- ==========================================
-local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+-- ===== Réglages =====
+local SENSIBILITE = 0.007
+local SENSIBILITE_PORTEE = 0.0045
+local LISSAGE_SOURIS = 40
+local RAIDEUR, AMORTI = 310, 26
+local VITESSE_MAX_BRAS = 18.0
+local INERTIE_MEMBRE = 22.0
+local SOUPLESSE_TETE = 16.5
+local INTERVALLE_ENVOI = 1 / 40
+local BATTEMENT = 0.15
+local SEUIL_POSITION = 0.006
+local SEUIL_ANGLE = 0.99997
+local INTERVALLE_APERCU = 1 / 30
+local INTERVALLE_CIBLE = 1 / 20
 
-local Window = Rayfield:CreateWindow({
-	Name = "NexusVR Mobile",
-	Icon = 0,
-	LoadingTitle = "NexusVR Loader",
-	LoadingSubtitle = "Scan du jeu en cours...",
-	Theme = "Default",
-	DisableRayfieldPrompts = true,
-	DisableBuildWarnings = true,
-	ConfigurationSaving = { Enabled = false },
-})
+-- Tutoriel
+local AFFICHER_TUTO = true
+local VITESSE_DEFILEMENT_TUTO = 16.0
+local PAUSE_AVANT_DEFILEMENT = 1.4
 
-local function notifyRayfield(title, content, duration)
-	Rayfield:Notify({
-		Title = title,
-		Content = content,
-		Duration = duration or 4,
-	})
+-- Zoom / Dézoom (touches I et O)
+local VITESSE_ZOOM = 18.0
+local ZOOM_MIN = 0.5
+local ZOOM_MAX = 65.0
+
+-- Hauteur accroupi (avec limites)
+local ACCROUPI_DEFAUT = 0.85
+local ACCROUPI_MIN = 0.15
+local ACCROUPI_MAX = 1.35
+
+-- Éloignement des bras par rapport au corps (avec limites)
+local PORTEE_MIN = 0.65
+local PORTEE_MAX = 1.65
+local VITESSE_PORTEE_TOUCHES = 0.85
+
+local ASSIS_HAUTEUR = 0.72
+local GARDER_POSE = false
+
+-- Aide au toucher / frappe naturelle
+local PORTEE_CIBLE = 5.5
+local FORCE_AIMANT_CIBLE = 0.42
+local DUREE_COUP = 0.24
+
+-- Constantes angulaires pré-calculées
+local DEG_35 = math.rad(35)
+local DEG_82 = math.rad(82)
+local DEG_88 = math.rad(88)
+local DEG_112 = math.rad(112)
+local DEG_132 = math.rad(132)
+local DEG_142 = math.rad(142)
+local DEG_148 = math.rad(148)
+local DEG_165 = math.rad(165)
+local DEG_68 = math.rad(68)
+local DEG_48 = math.rad(48)
+local DEG_85 = math.rad(85)
+local DEG_95 = math.rad(95)
+local DEG_64 = math.rad(64)
+local DEG_22 = math.rad(22)
+local DEG_16 = math.rad(16)
+local HALF_PI = math.pi * 0.5
+local MAX_RAISE = math.pi * 0.85
+
+local nexus = ReplicatedStorage:FindFirstChild("NexusVRCharacterModel")
+local updateInputs = nexus and nexus:FindFirstChild("UpdateInputs", true) or nil
+local replicationReady = nexus and nexus:FindFirstChild("ReplicationReady", true) or nil
+
+local function smooth(speed, dt)
+	return 1 - math.exp(-speed * dt)
 end
 
--- ==========================================
--- Scan unique souple (insensible a la casse)
--- ==========================================
-local function scanGameOnce()
-	local nexusModel = nil
-	local updateRemote = nil
-	local replicationRemote = nil
-
-	for _, obj in ipairs(game:GetDescendants()) do
-		local lowerName = string.lower(obj.Name)
-		if not nexusModel and string.find(lowerName, "nexusvr", 1, true) then
-			nexusModel = obj
-		end
-		if obj:IsA("RemoteEvent") then
-			if not updateRemote and string.find(lowerName, "updateinput", 1, true) then
-				updateRemote = obj
-			elseif not replicationRemote and string.find(lowerName, "replicationready", 1, true) then
-				replicationRemote = obj
-			end
-		end
-	end
-
-	-- On autorise l'envoi des que updateRemote existe
-	local vrAvailable = (updateRemote ~= nil)
-	return vrAvailable, nexusModel, updateRemote, replicationRemote
+local function newArm(side, key, name)
+	return {
+		side = side, key = key, name = name, held = false,
+		targetRaise = 0, targetSpread = 0,
+		raise = 0, spread = 0,
+		targetReachMult = 1.0,
+		reachMult = 1.0,
+		pos = Vector3.zero, vel = Vector3.zero,
+		smoothElbowAngle = 0,
+		smoothWristPitch = 0,
+		smoothWristRoll = 0,
+		handCF = nil,
+		sentHandCF = nil,
+		strikeTimer = 0,
+		strikeDir = 1,
+		length = 1.5,
+		joint = nil,
+		elbowJoint = nil,
+		wristJoint = nil,
+		previewPart = nil,
+		marker = nil,
+	}
 end
 
-local isVRAvailable, nexusFound, updateInputsRemote, replicationReadyRemote = scanGameOnce()
+local left = newArm(-1, Enum.KeyCode.R, "Left")
+local right = newArm(1, Enum.KeyCode.E, "Right")
+local arms = { left, right }
 
-local function triggerReplicationReady()
-	if replicationReadyRemote then
+local clicking, crouched, seated, bending, mouseLockedByUs = false, false, false, false, false
+local shiftHeld, altHeld, extendHeld, retractHeld = false, false, false, false
+local zoomInHeld, zoomOutHeld = false, false
+local lookAroundMode, headTouchMode, frontArmsMode = false, false, false
+local presetMode = nil
+local frozenRotation, frozenOffset
+local char, hum, root, lowerTorsoRoot, neck, waist, eyeHeight, scale = nil, nil, nil, nil, nil, nil, 1.5, 1
+local leftHip, rightHip, leftKnee, rightKnee
+local crouchTargetLevel = ACCROUPI_DEFAUT
+local crouchAmount, seatAmount, walkPhase, walkAmount = 0, 0, 0, 0
+local lastYaw, yawVelocity = 0, 0
+local smoothHeadPitch, smoothHeadYawLag, smoothHeadRoll = 0, 0, 0
+local sendTimer, lastSendTime, lastUpdateTime = 0, 0, 0
+local sentHeadCF = nil
+local lastHeadCFrame = nil
+local cachedTargetPos = nil
+local targetScanTimer = 0
+
+local netPayload = {
+	HeadCFrame = nil,
+	LeftHandCFrame = nil,
+	RightHandCFrame = nil,
+	CurrentWalkspeed = 0,
+	UpdateTime = 0,
+}
+
+local function unlockMouse()
+	frozenRotation, frozenOffset = nil, nil
+	if mouseLockedByUs then
 		pcall(function()
-			replicationReadyRemote:FireServer()
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 		end)
+		mouseLockedByUs = false
 	end
 end
 
-if isVRAvailable then
-	notifyRayfield("NexusVR", "Remote trouve ! Envoi actif vers le serveur.", 5)
-	triggerReplicationReady()
-else
-	notifyRayfield("NexusVR", "Aucun remote UpdateInputs trouve sur ce jeu.", 5)
-end
-
-player.CharacterAdded:Connect(function()
-	task.wait(0.5)
-	triggerReplicationReady()
-end)
-
--- ==========================================
--- Etats & Configuration
--- ==========================================
-local leftJoyMove = Vector2.new(0, 0)
-local rightJoyMove = Vector2.new(0, 0)
-local leftZMove = 0
-local rightZMove = 0
-
-local leftDragging = false
-local rightDragging = false
-
-local showLocalPOV = false
-local showTouchPads = true
-local reachMultiplier = 1.0
-local isCrouched = false
-local uiGhostMode = false
-
-local lastSendTime = 0
-local SEND_INTERVAL = 1 / 30
-local headCF = CFrame.new()
-local leftHandCF = CFrame.new()
-local rightHandCF = CFrame.new()
-
--- ==========================================
--- GUI Tactile
--- ==========================================
-local parentGui
-local okCore, coreGui = pcall(function()
-	return game:GetService("CoreGui")
-end)
-if gethui then
-	parentGui = gethui()
-elseif okCore and coreGui and coreGui:FindFirstChild("RobloxGui") then
-	parentGui = coreGui:FindFirstChild("RobloxGui")
-else
-	parentGui = player:WaitForChild("PlayerGui")
-end
-
-if parentGui:FindFirstChild("NexusVR_Mobile_UI") then
-	parentGui["NexusVR_Mobile_UI"]:Destroy()
-end
-
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "NexusVR_Mobile_UI"
-screenGui.ResetOnSpawn = false
-screenGui.DisplayOrder = 99999
-screenGui.IgnoreGuiInset = true
-screenGui.Parent = parentGui
-
-local touchElements = {}
-local joystickFrames = {}
-
-local function addCorner(parent, radius)
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, radius or 8)
-	corner.Parent = parent
-	return corner
-end
-
-local function addStroke(parent, color, thickness)
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = color or Color3.fromRGB(60, 60, 75)
-	stroke.Thickness = thickness or 1
-	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-	stroke.Parent = parent
-	return stroke
-end
-
--- Apercu POV Local
-local povFrame = Instance.new("ViewportFrame")
-povFrame.Name = "Local_POV_Window"
-povFrame.Size = UDim2.new(0, 170, 0, 170)
-povFrame.Position = UDim2.new(0.5, -85, 0, 52)
-povFrame.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
-povFrame.BackgroundTransparency = 0.1
-povFrame.Visible = false
-povFrame.Parent = screenGui
-addCorner(povFrame, 12)
-addStroke(povFrame, Color3.fromRGB(0, 170, 255), 1.5)
-povFrame.Ambient = Color3.fromRGB(180, 180, 190)
-povFrame.LightColor = Color3.fromRGB(255, 255, 255)
-povFrame.LightDirection = Vector3.new(-1, -2, -1)
-
-local povCamera = Instance.new("Camera")
-povFrame.CurrentCamera = povCamera
-povCamera.Parent = povFrame
-
-local povWorld = Instance.new("WorldModel")
-povWorld.Parent = povFrame
-
-local trackedClone = nil
-
-local function rebuildPOVClone()
-	if trackedClone then
-		trackedClone:Destroy()
-		trackedClone = nil
-	end
-	local char = player.Character
-	if char then
-		char.Archivable = true
-		trackedClone = char:Clone()
-		char.Archivable = false
-		for _, obj in ipairs(trackedClone:GetDescendants()) do
-			if obj:IsA("Script") or obj:IsA("LocalScript") then
-				obj:Destroy()
-			end
-		end
-		trackedClone.Parent = povWorld
-	end
-end
-
-local function updateLocalPOV()
-	if not showLocalPOV or not trackedClone then return end
-	local char = player.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not char or not root then return end
-
-	for _, part in ipairs(char:GetDescendants()) do
-		if part:IsA("BasePart") then
-			local clonePart = trackedClone:FindFirstChild(part.Name, true)
-			if clonePart and clonePart:IsA("BasePart") then
-				clonePart.CFrame = root.CFrame:ToObjectSpace(part.CFrame)
-			end
+local function adjustArmsReach(deltaMult)
+	local anyHeld = left.held or right.held
+	for i = 1, #arms do
+		local arm = arms[i]
+		if (not anyHeld) or arm.held then
+			arm.targetReachMult = math.clamp(arm.targetReachMult + deltaMult, PORTEE_MIN, PORTEE_MAX)
 		end
 	end
-
-	povCamera.CFrame = CFrame.lookAt(Vector3.new(0, 1.2, -5.5), Vector3.new(0, 0.4, 0))
 end
 
--- Pads tactiles Gauche / Droite
-local function createArmPad(name, anchor, pos, color, isRight)
-	local pad = Instance.new("Frame")
-	pad.Name = name .. "_Pad"
-	pad.Size = UDim2.new(0, 136, 0, 136)
-	pad.AnchorPoint = anchor
-	pad.Position = pos
-	pad.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
-	pad.BackgroundTransparency = 0.35
-	pad.BorderSizePixel = 0
-	pad.Active = true
-	pad.Parent = screenGui
-	addCorner(pad, 68)
-	addStroke(pad, color, 1.5)
+-- ===== UI Moderne : Bienvenue + Tuto Défilant Lent + Settings (Controls & Patch Logs) =====
+local playerGui = player:WaitForChild("PlayerGui")
 
-	local thumb = Instance.new("ImageButton")
-	thumb.Name = "Thumb"
-	thumb.Size = UDim2.new(0, 50, 0, 50)
-	thumb.Position = UDim2.new(0.5, -25, 0.5, -25)
-	thumb.BackgroundColor3 = color
-	thumb.BackgroundTransparency = 0.15
-	thumb.BorderSizePixel = 0
-	thumb.Parent = pad
-	addCorner(thumb, 25)
+local gui = Instance.new("ScreenGui")
+gui.Name = "FakeVR_Apercu"
+gui.ResetOnSpawn = false
+gui.Parent = playerGui
 
-	table.insert(touchElements, pad)
-	table.insert(joystickFrames, {
-		Frame = pad,
-		BaseSize = Vector2.new(136, 136),
-		Thumb = thumb,
-		BaseThumbSize = Vector2.new(50, 50),
-	})
+local tutoGui = Instance.new("ScreenGui")
+tutoGui.Name = "FakeVR_TutoUI"
+tutoGui.ResetOnSpawn = false
+tutoGui.DisplayOrder = 50
+tutoGui.Parent = playerGui
 
-	local dragging = false
-	local activeInput = nil
+local tutoCancelled = false
 
-	local function updateInput(input)
-		local center = pad.AbsolutePosition + (pad.AbsoluteSize / 2)
-		local delta = Vector2.new(input.Position.X, input.Position.Y) - center
-		local maxDist = math.max((pad.AbsoluteSize.X / 2) - 14, 1)
-		local dist = math.clamp(delta.Magnitude, 0, maxDist)
-		local dir = delta.Magnitude > 0 and delta.Unit or Vector2.new(0, 0)
+local GUIDE_LINES = table.concat({
+	"• étape 1 : Maintenez E + souris pour bouger ou lever le bras droit",
+	"• étape 2 : Maintenez R + souris pour contrôler le bras gauche",
+	"• étape 3 : Maintenez Shift + souris (ou K / L) pour éloigner ou rapprocher les bras",
+	"• étape 4 : Maintenez Clic gauche pour tendre les bras devant, ou F pour plier le coude",
+	"• étape 5 : C pour s'accroupir (+ Alt + souris pour régler la hauteur), B pour s'asseoir",
+	"• étape 6 : I pour zoomer la caméra, O pour dézoomer",
+	"• étape 7 : G pour frapper / toucher une cible proche, P pour pointer du doigt",
+	"• étape 8 : T regarder autour, H main à la tête, U bras posés devant",
+	"• étape 9 : Numpad 1 à 9 pour les emotes (Câlin, Coucou, Dab, Floss, Bounce, Clap, Victoire, Danse, Flex)",
+	"• étape 10 : X pour tout réinitialiser, V pour afficher/cacher l'aperçu",
+}, "\n\n")
 
-		thumb.Position = UDim2.new(
-			0.5,
-			(-thumb.AbsoluteSize.X / 2) + (dir.X * dist),
-			0.5,
-			(-thumb.AbsoluteSize.Y / 2) + (dir.Y * dist)
-		)
+local PATCH_LOGS_TEXT = table.concat({
+	"[v1.5 — Mouvement de Tête Plus Réaliste]",
+	"• Inertie naturelle du cou et suivi souple du regard sans bloquer la caméra",
+	"• Micro-inclinaisons vivantes à la rotation, respiration et accroupissement",
+	"",
+	"[v1.4 — Patch Logs]",
+	"• Ajout de l'onglet Patch Logs dans Settings pour suivre toutes les maj",
+	"• Défilement du tuto ralenti et plus lisible avec bouton Settings persistant",
+	"",
+	"[v1.3 — Caméra I/O & Optimisation]",
+	"• Touches I (zoom) et O (dézoom) ajoutées sans bloquer la molette",
+	"• Pré-calcul des angles, réutilisation de la table réseau et scan cible cadencé",
+	"",
+	"[v1.2 — Hauteur Accroupi & Portée des Bras]",
+	"• Hauteur d'accroupissement réglable avec limites (C + Alt + souris Y)",
+	"• Éloignement / rapprochement des bras avec limites (Shift + souris Y ou K / L)",
+	"",
+	"[v1.1 — UI Moderne & Stabilité Bras en Marche]",
+	"• Carte d'accueil 'Bienvenue dans le monde VR PC' + tuto défilant + Skip Tuto",
+	"• Suppression du balancement automatique des bras pendant la marche",
+	"• Ajout de l'inertie coude/poignet, limite de vitesse angulaire et 9 emotes Numpad",
+}, "\n")
 
-		local intensity = dist / maxDist
-		local moveVec = Vector2.new(dir.X * intensity, -dir.Y * intensity)
-		if isRight then
-			rightJoyMove = moveVec
-		else
-			leftJoyMove = moveVec
-		end
+-- 1. Carte d'accueil centrale
+local welcomeCard = Instance.new("Frame")
+welcomeCard.Name = "WelcomeCard"
+welcomeCard.Size = UDim2.fromOffset(490, 108)
+welcomeCard.AnchorPoint = Vector2.new(0.5, 0.5)
+welcomeCard.Position = UDim2.fromScale(0.5, 0.5)
+welcomeCard.BackgroundColor3 = Color3.fromRGB(11, 13, 20)
+welcomeCard.BackgroundTransparency = 1
+welcomeCard.BorderSizePixel = 0
+welcomeCard.Visible = false
+welcomeCard.Parent = tutoGui
+Instance.new("UICorner", welcomeCard).CornerRadius = UDim.new(0, 20)
+
+local welcomeGrad = Instance.new("UIGradient")
+welcomeGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 20, 32)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 12, 18)),
+})
+welcomeGrad.Rotation = 135
+welcomeGrad.Parent = welcomeCard
+
+local welcomeStroke = Instance.new("UIStroke")
+welcomeStroke.Color = Color3.fromRGB(125, 110, 255)
+welcomeStroke.Thickness = 1.4
+welcomeStroke.Transparency = 1
+welcomeStroke.Parent = welcomeCard
+
+local welcomeTag = Instance.new("TextLabel")
+welcomeTag.Size = UDim2.new(1, -36, 0, 22)
+welcomeTag.Position = UDim2.fromOffset(18, 14)
+welcomeTag.BackgroundTransparency = 1
+welcomeTag.Font = Enum.Font.GothamBold
+welcomeTag.TextSize = 11
+welcomeTag.TextXAlignment = Enum.TextXAlignment.Left
+welcomeTag.TextColor3 = Color3.fromRGB(130, 215, 255)
+welcomeTag.TextTransparency = 1
+welcomeTag.Text = "SYSTEME IMMERSIF  •  PC"
+welcomeTag.Parent = welcomeCard
+
+local welcomeLabel = Instance.new("TextLabel")
+welcomeLabel.Size = UDim2.new(1, -36, 0, 38)
+welcomeLabel.Position = UDim2.fromOffset(18, 42)
+welcomeLabel.BackgroundTransparency = 1
+welcomeLabel.Font = Enum.Font.GothamBold
+welcomeLabel.TextSize = 23
+welcomeLabel.TextXAlignment = Enum.TextXAlignment.Left
+welcomeLabel.TextColor3 = Color3.fromRGB(248, 250, 255)
+welcomeLabel.TextTransparency = 1
+welcomeLabel.Text = "Bienvenue dans le monde VR PC"
+welcomeLabel.Parent = welcomeCard
+
+-- 2. Panneau tutoriel défilant (lent et lisible)
+local scrollPanel = Instance.new("Frame")
+scrollPanel.Name = "ScrollPanel"
+scrollPanel.Size = UDim2.fromOffset(530, 275)
+scrollPanel.AnchorPoint = Vector2.new(0.5, 0.5)
+scrollPanel.Position = UDim2.fromScale(0.5, 0.5)
+scrollPanel.BackgroundColor3 = Color3.fromRGB(11, 13, 20)
+scrollPanel.BackgroundTransparency = 0.08
+scrollPanel.BorderSizePixel = 0
+scrollPanel.ClipsDescendants = true
+scrollPanel.Visible = false
+scrollPanel.Parent = tutoGui
+Instance.new("UICorner", scrollPanel).CornerRadius = UDim.new(0, 20)
+
+local panelGrad = Instance.new("UIGradient")
+panelGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 19, 30)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(9, 11, 17)),
+})
+panelGrad.Rotation = 135
+panelGrad.Parent = scrollPanel
+
+local scrollStroke = Instance.new("UIStroke")
+scrollStroke.Color = Color3.fromRGB(125, 110, 255)
+scrollStroke.Thickness = 1.4
+scrollStroke.Transparency = 0.25
+scrollStroke.Parent = scrollPanel
+
+local topAccent = Instance.new("Frame")
+topAccent.Size = UDim2.new(1, 0, 0, 3)
+topAccent.Position = UDim2.fromOffset(0, 0)
+topAccent.BackgroundColor3 = Color3.fromRGB(115, 200, 255)
+topAccent.BorderSizePixel = 0
+topAccent.Parent = scrollPanel
+
+local accentGrad = Instance.new("UIGradient")
+accentGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(95, 185, 255)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(165, 110, 255)),
+})
+accentGrad.Parent = topAccent
+
+local scrollTitle = Instance.new("TextLabel")
+scrollTitle.Size = UDim2.new(1, -36, 0, 44)
+scrollTitle.Position = UDim2.fromOffset(18, 12)
+scrollTitle.BackgroundTransparency = 1
+scrollTitle.Font = Enum.Font.GothamBold
+scrollTitle.TextSize = 20
+scrollTitle.TextXAlignment = Enum.TextXAlignment.Left
+scrollTitle.TextColor3 = Color3.fromRGB(248, 250, 255)
+scrollTitle.Text = "Comment Utiliser la VR sur pc ?"
+scrollTitle.Parent = scrollPanel
+
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, -36, 0, 1)
+divider.Position = UDim2.fromOffset(18, 58)
+divider.BackgroundColor3 = Color3.fromRGB(140, 160, 210)
+divider.BackgroundTransparency = 0.75
+divider.BorderSizePixel = 0
+divider.Parent = scrollPanel
+
+local clipArea = Instance.new("Frame")
+clipArea.Size = UDim2.new(1, -36, 1, -74)
+clipArea.Position = UDim2.fromOffset(18, 66)
+clipArea.BackgroundTransparency = 1
+clipArea.ClipsDescendants = true
+clipArea.Parent = scrollPanel
+
+local scrollText = Instance.new("TextLabel")
+scrollText.Size = UDim2.new(1, 0, 0, 620)
+scrollText.Position = UDim2.fromOffset(0, 12)
+scrollText.BackgroundTransparency = 1
+scrollText.Font = Enum.Font.GothamMedium
+scrollText.TextSize = 15
+scrollText.LineHeight = 1.42
+scrollText.TextColor3 = Color3.fromRGB(224, 231, 246)
+scrollText.TextXAlignment = Enum.TextXAlignment.Left
+scrollText.TextYAlignment = Enum.TextYAlignment.Top
+scrollText.TextWrapped = true
+scrollText.Text = GUIDE_LINES
+scrollText.Parent = clipArea
+
+-- 3. Fenêtre Settings avec onglets Controls & Patch Logs
+local settingsPanel = Instance.new("Frame")
+settingsPanel.Name = "SettingsPanel"
+settingsPanel.Size = UDim2.fromOffset(550, 415)
+settingsPanel.AnchorPoint = Vector2.new(0.5, 0.5)
+settingsPanel.Position = UDim2.fromScale(0.5, 0.5)
+settingsPanel.BackgroundColor3 = Color3.fromRGB(11, 13, 20)
+settingsPanel.BackgroundTransparency = 0.05
+settingsPanel.BorderSizePixel = 0
+settingsPanel.Visible = false
+settingsPanel.ZIndex = 10
+settingsPanel.Parent = tutoGui
+Instance.new("UICorner", settingsPanel).CornerRadius = UDim.new(0, 20)
+
+local settingsGrad = Instance.new("UIGradient")
+settingsGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 20, 32)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(9, 11, 17)),
+})
+settingsGrad.Rotation = 135
+settingsGrad.Parent = settingsPanel
+
+local settingsStroke = Instance.new("UIStroke")
+settingsStroke.Color = Color3.fromRGB(125, 110, 255)
+settingsStroke.Thickness = 1.4
+settingsStroke.Transparency = 0.2
+settingsStroke.Parent = settingsPanel
+
+local settingsTopAccent = Instance.new("Frame")
+settingsTopAccent.Size = UDim2.new(1, 0, 0, 3)
+settingsTopAccent.BackgroundColor3 = Color3.fromRGB(115, 200, 255)
+settingsTopAccent.BorderSizePixel = 0
+settingsTopAccent.ZIndex = 11
+settingsTopAccent.Parent = settingsPanel
+
+local settingsAccentGrad = Instance.new("UIGradient")
+settingsAccentGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(95, 185, 255)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(165, 110, 255)),
+})
+settingsAccentGrad.Parent = settingsTopAccent
+
+local settingsTitle = Instance.new("TextLabel")
+settingsTitle.Size = UDim2.new(1, -90, 0, 38)
+settingsTitle.Position = UDim2.fromOffset(18, 12)
+settingsTitle.BackgroundTransparency = 1
+settingsTitle.Font = Enum.Font.GothamBold
+settingsTitle.TextSize = 19
+settingsTitle.TextXAlignment = Enum.TextXAlignment.Left
+settingsTitle.TextColor3 = Color3.fromRGB(248, 250, 255)
+settingsTitle.Text = "Settings"
+settingsTitle.ZIndex = 11
+settingsTitle.Parent = settingsPanel
+
+local tabControlsBtn = Instance.new("TextButton")
+tabControlsBtn.Size = UDim2.fromOffset(105, 28)
+tabControlsBtn.Position = UDim2.fromOffset(18, 52)
+tabControlsBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 66)
+tabControlsBtn.BorderSizePixel = 0
+tabControlsBtn.Font = Enum.Font.GothamBold
+tabControlsBtn.TextSize = 12
+tabControlsBtn.TextColor3 = Color3.fromRGB(130, 215, 255)
+tabControlsBtn.Text = "Controls"
+tabControlsBtn.ZIndex = 12
+tabControlsBtn.Parent = settingsPanel
+Instance.new("UICorner", tabControlsBtn).CornerRadius = UDim.new(0, 8)
+
+local tabPatchBtn = Instance.new("TextButton")
+tabPatchBtn.Size = UDim2.fromOffset(115, 28)
+tabPatchBtn.Position = UDim2.fromOffset(131, 52)
+tabPatchBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+tabPatchBtn.BorderSizePixel = 0
+tabPatchBtn.Font = Enum.Font.GothamBold
+tabPatchBtn.TextSize = 12
+tabPatchBtn.TextColor3 = Color3.fromRGB(185, 195, 220)
+tabPatchBtn.Text = "Patch Logs"
+tabPatchBtn.ZIndex = 12
+tabPatchBtn.Parent = settingsPanel
+Instance.new("UICorner", tabPatchBtn).CornerRadius = UDim.new(0, 8)
+
+local closeSettingsBtn = Instance.new("TextButton")
+closeSettingsBtn.Size = UDim2.fromOffset(34, 30)
+closeSettingsBtn.AnchorPoint = Vector2.new(1, 0)
+closeSettingsBtn.Position = UDim2.new(1, -16, 0, 16)
+closeSettingsBtn.BackgroundColor3 = Color3.fromRGB(22, 27, 42)
+closeSettingsBtn.BorderSizePixel = 0
+closeSettingsBtn.Font = Enum.Font.GothamBold
+closeSettingsBtn.TextSize = 14
+closeSettingsBtn.TextColor3 = Color3.fromRGB(235, 240, 255)
+closeSettingsBtn.Text = "✕"
+closeSettingsBtn.ZIndex = 12
+closeSettingsBtn.Parent = settingsPanel
+Instance.new("UICorner", closeSettingsBtn).CornerRadius = UDim.new(0, 8)
+
+local settingsDivider = Instance.new("Frame")
+settingsDivider.Size = UDim2.new(1, -36, 0, 1)
+settingsDivider.Position = UDim2.fromOffset(18, 88)
+settingsDivider.BackgroundColor3 = Color3.fromRGB(140, 160, 210)
+settingsDivider.BackgroundTransparency = 0.75
+settingsDivider.BorderSizePixel = 0
+settingsDivider.ZIndex = 11
+settingsDivider.Parent = settingsPanel
+
+local settingsScroll = Instance.new("ScrollingFrame")
+settingsScroll.Size = UDim2.new(1, -32, 1, -102)
+settingsScroll.Position = UDim2.fromOffset(16, 94)
+settingsScroll.BackgroundTransparency = 1
+settingsScroll.BorderSizePixel = 0
+settingsScroll.ScrollBarThickness = 4
+settingsScroll.ScrollBarImageColor3 = Color3.fromRGB(125, 195, 255)
+settingsScroll.CanvasSize = UDim2.fromOffset(0, 620)
+settingsScroll.ZIndex = 11
+settingsScroll.Parent = settingsPanel
+
+local settingsContent = Instance.new("TextLabel")
+settingsContent.Size = UDim2.new(1, -12, 0, 610)
+settingsContent.Position = UDim2.fromOffset(4, 2)
+settingsContent.BackgroundTransparency = 1
+settingsContent.Font = Enum.Font.GothamMedium
+settingsContent.TextSize = 14
+settingsContent.LineHeight = 1.38
+settingsContent.TextColor3 = Color3.fromRGB(228, 234, 248)
+settingsContent.TextXAlignment = Enum.TextXAlignment.Left
+settingsContent.TextYAlignment = Enum.TextYAlignment.Top
+settingsContent.TextWrapped = true
+settingsContent.Text = GUIDE_LINES
+settingsContent.ZIndex = 12
+settingsContent.Parent = settingsScroll
+
+local function setSettingsTab(tabName)
+	if tabName == "PatchLogs" then
+		settingsContent.Text = PATCH_LOGS_TEXT
+		settingsContent.Size = UDim2.new(1, -12, 0, 680)
+		settingsScroll.CanvasSize = UDim2.fromOffset(0, 690)
+		tabPatchBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 66)
+		tabPatchBtn.TextColor3 = Color3.fromRGB(130, 215, 255)
+		tabControlsBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+		tabControlsBtn.TextColor3 = Color3.fromRGB(185, 195, 220)
+	else
+		settingsContent.Text = GUIDE_LINES
+		settingsContent.Size = UDim2.new(1, -12, 0, 520)
+		settingsScroll.CanvasSize = UDim2.fromOffset(0, 530)
+		tabControlsBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 66)
+		tabControlsBtn.TextColor3 = Color3.fromRGB(130, 215, 255)
+		tabPatchBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+		tabPatchBtn.TextColor3 = Color3.fromRGB(185, 195, 220)
 	end
+	settingsScroll.CanvasPosition = Vector2.zero
+end
 
-	thumb.InputBegan:Connect(function(input)
-		if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) and not dragging then
-			dragging = true
-			activeInput = input
-			if isRight then rightDragging = true else leftDragging = true end
-			updateInput(input)
+table.insert(connections, tabControlsBtn.MouseButton1Click:Connect(function()
+	setSettingsTab("Controls")
+end))
+
+table.insert(connections, tabPatchBtn.MouseButton1Click:Connect(function()
+	setSettingsTab("PatchLogs")
+end))
+
+-- 4. Boutons en bas à droite : "Settings" + "Skip Tuto"
+local settingsBtn = Instance.new("TextButton")
+settingsBtn.Name = "SettingsButton"
+settingsBtn.Size = UDim2.fromOffset(108, 40)
+settingsBtn.AnchorPoint = Vector2.new(1, 1)
+settingsBtn.Position = UDim2.new(1, -22, 1, -22)
+settingsBtn.BackgroundColor3 = Color3.fromRGB(13, 16, 25)
+settingsBtn.BorderSizePixel = 0
+settingsBtn.TextColor3 = Color3.fromRGB(235, 242, 255)
+settingsBtn.Font = Enum.Font.GothamBold
+settingsBtn.TextSize = 13
+settingsBtn.Text = "⚙ Settings"
+settingsBtn.AutoButtonColor = false
+settingsBtn.ZIndex = 8
+settingsBtn.Parent = tutoGui
+Instance.new("UICorner", settingsBtn).CornerRadius = UDim.new(0, 12)
+
+local settingsBtnStroke = Instance.new("UIStroke")
+settingsBtnStroke.Color = Color3.fromRGB(125, 110, 255)
+settingsBtnStroke.Thickness = 1.2
+settingsBtnStroke.Transparency = 0.25
+settingsBtnStroke.Parent = settingsBtn
+
+local skipBtn = Instance.new("TextButton")
+skipBtn.Name = "SkipTutoButton"
+skipBtn.Size = UDim2.fromOffset(128, 40)
+skipBtn.AnchorPoint = Vector2.new(1, 1)
+skipBtn.Position = UDim2.new(1, -140, 1, -22)
+skipBtn.BackgroundColor3 = Color3.fromRGB(13, 16, 25)
+skipBtn.BorderSizePixel = 0
+skipBtn.TextColor3 = Color3.fromRGB(245, 248, 255)
+skipBtn.Font = Enum.Font.GothamBold
+skipBtn.TextSize = 13
+skipBtn.Text = "Skip Tuto  →"
+skipBtn.AutoButtonColor = false
+skipBtn.ZIndex = 8
+skipBtn.Parent = tutoGui
+Instance.new("UICorner", skipBtn).CornerRadius = UDim.new(0, 12)
+
+local skipStroke = Instance.new("UIStroke")
+skipStroke.Color = Color3.fromRGB(125, 195, 255)
+skipStroke.Thickness = 1.2
+skipStroke.Transparency = 0.25
+skipStroke.Parent = skipBtn
+
+local function bindHover(btn, stroke)
+	table.insert(connections, btn.MouseEnter:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.16), { BackgroundColor3 = Color3.fromRGB(26, 33, 52) }):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.16), { Transparency = 0 }):Play()
+	end))
+	table.insert(connections, btn.MouseLeave:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.16), { BackgroundColor3 = Color3.fromRGB(13, 16, 25) }):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.16), { Transparency = 0.25 }):Play()
+	end))
+end
+
+bindHover(settingsBtn, settingsBtnStroke)
+bindHover(skipBtn, skipStroke)
+
+local function stopTutorialUI()
+	tutoCancelled = true
+	welcomeCard.Visible = false
+	scrollPanel.Visible = false
+	skipBtn.Visible = false
+end
+
+table.insert(connections, skipBtn.MouseButton1Click:Connect(function()
+	stopTutorialUI()
+end))
+
+table.insert(connections, settingsBtn.MouseButton1Click:Connect(function()
+	settingsPanel.Visible = not settingsPanel.Visible
+	if settingsPanel.Visible then
+		stopTutorialUI()
+	end
+end))
+
+table.insert(connections, closeSettingsBtn.MouseButton1Click:Connect(function()
+	settingsPanel.Visible = false
+end))
+
+if AFFICHER_TUTO then
+	task.spawn(function()
+		welcomeCard.Visible = true
+		TweenService:Create(welcomeCard, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			BackgroundTransparency = 0.08
+		}):Play()
+		TweenService:Create(welcomeStroke, TweenInfo.new(0.45), { Transparency = 0.2 }):Play()
+		TweenService:Create(welcomeTag, TweenInfo.new(0.45), { TextTransparency = 0 }):Play()
+		TweenService:Create(welcomeLabel, TweenInfo.new(0.45), { TextTransparency = 0 }):Play()
+
+		task.wait(2.2)
+		if not active or tutoCancelled then return end
+
+		local outCard = TweenService:Create(welcomeCard, TweenInfo.new(0.35), { BackgroundTransparency = 1 })
+		local outStroke = TweenService:Create(welcomeStroke, TweenInfo.new(0.35), { Transparency = 1 })
+		local outTag = TweenService:Create(welcomeTag, TweenInfo.new(0.35), { TextTransparency = 1 })
+		local outLabel = TweenService:Create(welcomeLabel, TweenInfo.new(0.35), { TextTransparency = 1 })
+		outCard:Play()
+		outStroke:Play()
+		outTag:Play()
+		outLabel:Play()
+		outCard.Completed:Wait()
+		welcomeCard.Visible = false
+
+		if not active or tutoCancelled then return end
+		scrollPanel.Visible = true
+		local startY = 8
+		scrollText.Position = UDim2.fromOffset(0, startY)
+
+		task.wait(PAUSE_AVANT_DEFILEMENT)
+		if not active or tutoCancelled then return end
+
+		local textHeight = math.max(scrollText.TextBounds.Y, 440)
+		local viewHeight = clipArea.AbsoluteSize.Y > 0 and clipArea.AbsoluteSize.Y or 200
+		local endY = -(textHeight - viewHeight + 24)
+		local distance = math.max(120, startY - endY)
+		local duration = distance / VITESSE_DEFILEMENT_TUTO
+		local elapsed = 0
+
+		while active and not tutoCancelled and elapsed < duration do
+			local stepDt = RunService.RenderStepped:Wait()
+			if tutoCancelled or not active then break end
+			elapsed += stepDt
+			local alpha = math.clamp(elapsed / duration, 0, 1)
+			local curY = startY + (endY - startY) * alpha
+			scrollText.Position = UDim2.fromOffset(0, curY)
+		end
+
+		if active and not tutoCancelled then
+			task.wait(1.0)
+			stopTutorialUI()
 		end
 	end)
+else
+	stopTutorialUI()
+end
 
-	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input == activeInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
-			updateInput(input)
+-- ===== Aperçu VR moderne (vu de face) =====
+local frame = Instance.new("ViewportFrame")
+frame.Size = UDim2.fromOffset(268, 308)
+frame.AnchorPoint = Vector2.new(1, 0)
+frame.Position = UDim2.new(1, -18, 0, 18)
+frame.BackgroundColor3 = Color3.fromRGB(11, 13, 20)
+frame.BackgroundTransparency = 0.08
+frame.BorderSizePixel = 0
+frame.Ambient = Color3.fromRGB(200, 205, 220)
+frame.Visible = false
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 18)
+
+local previewStroke = Instance.new("UIStroke")
+previewStroke.Color = Color3.fromRGB(125, 110, 255)
+previewStroke.Thickness = 1.2
+previewStroke.Transparency = 0.3
+previewStroke.Parent = frame
+
+local previewBadge = Instance.new("TextLabel")
+previewBadge.Size = UDim2.fromOffset(92, 22)
+previewBadge.Position = UDim2.fromOffset(12, 12)
+previewBadge.BackgroundColor3 = Color3.fromRGB(22, 27, 42)
+previewBadge.BorderSizePixel = 0
+previewBadge.Font = Enum.Font.GothamBold
+previewBadge.TextSize = 11
+previewBadge.TextColor3 = Color3.fromRGB(130, 215, 255)
+previewBadge.Text = "APERÇU VR"
+previewBadge.ZIndex = 3
+previewBadge.Parent = frame
+Instance.new("UICorner", previewBadge).CornerRadius = UDim.new(0, 8)
+
+local previewCamera = Instance.new("Camera")
+previewCamera.FieldOfView = 50
+previewCamera.CFrame = CFrame.lookAt(Vector3.new(0, 0.7, 7.5), Vector3.new(0, 0.2, 0))
+previewCamera.Parent = frame
+frame.CurrentCamera = previewCamera
+
+local world = Instance.new("WorldModel")
+world.Parent = frame
+
+local pairsList = {}
+local previewHead = nil
+local previewChar = nil
+local previewToken = 0
+local previewTimer = 0
+
+local function makeHandMarker(color)
+	local m = Instance.new("Part")
+	m.Size = Vector3.new(0.4, 0.4, 0.4)
+	m.Shape = Enum.PartType.Ball
+	m.Material = Enum.Material.Neon
+	m.Color = color
+	m.Anchored = true
+	m.CanCollide = false
+	m.Parent = world
+	return m
+end
+
+local function clearPreview()
+	previewToken += 1
+	previewChar = nil
+	previewHead = nil
+	left.previewPart, right.previewPart = nil, nil
+	left.marker, right.marker = nil, nil
+	table.clear(pairsList)
+	world:ClearAllChildren()
+end
+
+local function buildPreview(character)
+	if not active or not character then return end
+	clearPreview()
+	previewChar = character
+	local token = previewToken
+
+	if not player:HasAppearanceLoaded() then
+		player.CharacterAppearanceLoaded:Wait()
+	end
+	task.wait(0.15)
+	if not active or token ~= previewToken then return end
+
+	local originals = {}
+	for _, item in ipairs(character:GetDescendants()) do
+		if item:IsA("BasePart") then
+			table.insert(originals, item)
+			item:SetAttribute("ApercuId", #originals)
 		end
-	end)
+	end
 
-	UserInputService.InputEnded:Connect(function(input)
-		if dragging and (input == activeInput or input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
-			if input == activeInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
-				dragging = false
-				activeInput = nil
-				thumb.Position = UDim2.new(0.5, -thumb.AbsoluteSize.X / 2, 0.5, -thumb.AbsoluteSize.Y / 2)
-				if isRight then
-					rightDragging = false
-					rightJoyMove = Vector2.new(0, 0)
-				else
-					leftDragging = false
-					leftJoyMove = Vector2.new(0, 0)
+	local wasArchivable = character.Archivable
+	character.Archivable = true
+	local ok, copy = pcall(function()
+		return character:Clone()
+	end)
+	character.Archivable = wasArchivable
+	if not ok or not copy then return end
+
+	for _, item in ipairs(copy:GetDescendants()) do
+		if item:IsA("LuaSourceContainer") or item:IsA("JointInstance") or item:IsA("WeldConstraint") then
+			item:Destroy()
+		elseif item:IsA("BasePart") then
+			item.Anchored = true
+			item.CanCollide = false
+			local original = originals[item:GetAttribute("ApercuId")]
+			if original then
+				if item.Name == "Head" then
+					previewHead = item
+				elseif item.Name == "LeftUpperArm" or item.Name == "Left Arm" then
+					left.previewPart = item
+				elseif item.Name == "RightUpperArm" or item.Name == "Right Arm" then
+					right.previewPart = item
+				end
+				if item ~= previewHead and item ~= left.previewPart and item ~= right.previewPart then
+					table.insert(pairsList, { original, item })
 				end
 			end
 		end
-	end)
-end
-
-createArmPad("Left", Vector2.new(0, 1), UDim2.new(0, 16, 1, -68), Color3.fromRGB(255, 75, 75), false)
-createArmPad("Right", Vector2.new(1, 1), UDim2.new(1, -16, 1, -68), Color3.fromRGB(60, 140, 255), true)
-
--- Barre rapide en bas
-local quickBar = Instance.new("Frame")
-quickBar.Name = "QuickActionBar"
-quickBar.Size = UDim2.new(1, -24, 0, 44)
-quickBar.Position = UDim2.new(0, 12, 1, -50)
-quickBar.BackgroundTransparency = 1
-quickBar.Parent = screenGui
-table.insert(touchElements, quickBar)
-
-local function makeQuickBtn(text, xPos, width, color, callback)
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(0, width, 0, 40)
-	btn.Position = UDim2.new(0, xPos, 0, 0)
-	btn.BackgroundColor3 = color
-	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	btn.Text = text
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 11
-	btn.Parent = quickBar
-	addCorner(btn, 8)
-	addStroke(btn, Color3.fromRGB(70, 70, 90), 1)
-	btn.MouseButton1Click:Connect(callback)
-	return btn
-end
-
-makeQuickBtn("Lever Bras", 0, 78, Color3.fromRGB(35, 95, 160), function()
-	leftJoyMove = Vector2.new(0, 0.85)
-	rightJoyMove = Vector2.new(0, 0.85)
-	leftZMove = 0.2
-	rightZMove = 0.2
-end)
-
-makeQuickBtn("Tend Avant", 84, 78, Color3.fromRGB(35, 130, 110), function()
-	leftJoyMove = Vector2.new(0.15, 0.25)
-	rightJoyMove = Vector2.new(-0.15, 0.25)
-	leftZMove = 0.85
-	rightZMove = 0.85
-end)
-
-makeQuickBtn("Baisser", 168, 70, Color3.fromRGB(130, 65, 65), function()
-	leftJoyMove = Vector2.new(0, -0.75)
-	rightJoyMove = Vector2.new(0, -0.75)
-	leftZMove = -0.2
-	rightZMove = -0.2
-end)
-
-makeQuickBtn("Reset", 244, 68, Color3.fromRGB(45, 45, 60), function()
-	leftJoyMove = Vector2.new(0, 0)
-	rightJoyMove = Vector2.new(0, 0)
-	leftZMove = 0
-	rightZMove = 0
-end)
-
--- ==========================================
--- Onglets Rayfield
--- ==========================================
-local Tab = Window:CreateTab("Mobile VR", 4483362458)
-Tab:CreateSection("Diagnostic & Controle")
-
-Tab:CreateLabel(isVRAvailable and "Remote UpdateInputs : TROUVE" or "Remote UpdateInputs : INTROUVABLE")
-Tab:CreateLabel(replicationReadyRemote and "Remote ReplicationReady : TROUVE" or "Remote ReplicationReady : ABSENT")
-
-Tab:CreateButton({
-	Name = "Renvoyer ReplicationReady",
-	Callback = function()
-		triggerReplicationReady()
-		notifyRayfield("NexusVR", "ReplicationReady envoye au serveur.", 3)
-	end,
-})
-
-Tab:CreateToggle({
-	Name = "Afficher Pads & Boutons Tactiles",
-	CurrentValue = true,
-	Callback = function(Value)
-		showTouchPads = Value
-		for _, el in ipairs(touchElements) do
-			el.Visible = Value
-		end
-	end,
-})
-
-Tab:CreateToggle({
-	Name = "Apercu POV Local",
-	CurrentValue = false,
-	Callback = function(Value)
-		showLocalPOV = Value
-		povFrame.Visible = Value
-		if Value then
-			rebuildPOVClone()
-		elseif trackedClone then
-			trackedClone:Destroy()
-			trackedClone = nil
-		end
-	end,
-})
-
-Tab:CreateToggle({
-	Name = "Accroupi (Floor Crouch)",
-	CurrentValue = false,
-	Callback = function(Value)
-		isCrouched = Value
-		local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-		if hum then
-			hum.HipHeight = isCrouched and -0.8 or 2.0
-		end
-	end,
-})
-
-Tab:CreateDropdown({
-	Name = "Portee (Reach)",
-	Options = {"1.0x", "1.8x", "2.5x"},
-	CurrentOption = {"1.0x"},
-	Callback = function(Option)
-		local selected = type(Option) == "table" and Option[1] or Option
-		if selected == "1.8x" then
-			reachMultiplier = 1.8
-		elseif selected == "2.5x" then
-			reachMultiplier = 2.5
-		else
-			reachMultiplier = 1.0
-		end
-
-		local scale = math.clamp(reachMultiplier * 0.85, 1, 1.3)
-		for _, joy in ipairs(joystickFrames) do
-			joy.Frame.Size = UDim2.new(0, joy.BaseSize.X * scale, 0, joy.BaseSize.Y * scale)
-			joy.Thumb.Size = UDim2.new(0, joy.BaseThumbSize.X * scale, 0, joy.BaseThumbSize.Y * scale)
-			joy.Thumb.Position = UDim2.new(0.5, -(joy.BaseThumbSize.X * scale) / 2, 0.5, -(joy.BaseThumbSize.Y * scale) / 2)
-		end
-	end,
-})
-
-Tab:CreateToggle({
-	Name = "Transparence UI (Ghost Mode)",
-	CurrentValue = false,
-	Callback = function(Value)
-		uiGhostMode = Value
-		local alpha = uiGhostMode and 0.75 or 0.35
-		for _, joy in ipairs(joystickFrames) do
-			joy.Frame.BackgroundTransparency = alpha
-		end
-	end,
-})
-
--- ==========================================
--- Boucle de calcul & envoi
--- ==========================================
-RunService.RenderStepped:Connect(function()
-	if not leftDragging then
-		leftJoyMove = leftJoyMove:Lerp(Vector2.new(0, 0), 0.08)
-	end
-	if not rightDragging then
-		rightJoyMove = rightJoyMove:Lerp(Vector2.new(0, 0), 0.08)
 	end
 
-	local char = player.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	local head = char and char:FindFirstChild("Head")
-	if char and root and head then
-		local rootCF = root.CFrame
-		local lookX, lookY, lookZ = camera.CFrame:ToEulerAnglesXYZ()
-		local headYOffset = isCrouched and -0.8 or 1.5
+	left.marker = makeHandMarker(Color3.fromRGB(0, 175, 255))
+	right.marker = makeHandMarker(Color3.fromRGB(255, 115, 65))
+	copy.Parent = world
+end
 
-		headCF = CFrame.new(rootCF.Position + Vector3.new(0, headYOffset, 0)) * CFrame.Angles(lookX, lookY, lookZ)
+local function updateArmPreview(arm, shoulderLocal, handLocalPos)
+	local part = arm.previewPart
+	if not part then return end
+	local dist = (handLocalPos - shoulderLocal).Magnitude
+	local length = math.max(dist, 0.45)
+	if math.abs(part.Size.Y - length) > 0.05 then
+		part.Size = Vector3.new(part.Size.X, length, part.Size.Z)
+	end
+	if dist > 0.001 then
+		part.CFrame = CFrame.lookAt((shoulderLocal + handLocalPos) * 0.5, handLocalPos) * CFrame.Angles(HALF_PI, 0, 0)
+	end
+	if arm.marker then
+		arm.marker.CFrame = CFrame.new(handLocalPos)
+	end
+end
 
-		local maxReach = 1.5 * reachMultiplier
-		local crouchArmDrop = isCrouched and -1.8 or 0.2
+table.insert(connections, RunService.PostSimulation:Connect(function(dt)
+	if not active or not (frame.Visible and root and root.Parent) then return end
+	previewTimer += dt
+	if previewTimer < INTERVALLE_APERCU then return end
+	previewTimer %= INTERVALLE_APERCU
 
-		local leftYPos = math.clamp(crouchArmDrop + (leftJoyMove.Y * maxReach), -3.6, 2.5 * reachMultiplier)
-		local rightYPos = math.clamp(crouchArmDrop + (rightJoyMove.Y * maxReach), -3.6, 2.5 * reachMultiplier)
+	local rootCF = root.CFrame
+	for i = 1, #pairsList do
+		local pair = pairsList[i]
+		local orig, clonePart = pair[1], pair[2]
+		if orig.Parent and clonePart.Parent then
+			clonePart.CFrame = rootCF:ToObjectSpace(orig.CFrame)
+		end
+	end
 
-		local currentZ_Left = math.clamp(-1.2 - (leftZMove * 1.2 * reachMultiplier), -2.6 * reachMultiplier, -0.3)
-		local currentZ_Right = math.clamp(-1.2 - (rightZMove * 1.2 * reachMultiplier), -2.6 * reachMultiplier, -0.3)
+	if lastHeadCFrame and previewHead then
+		previewHead.CFrame = rootCF:ToObjectSpace(lastHeadCFrame)
+	end
 
-		leftHandCF = rootCF
-			* CFrame.new(-1.2 + (leftJoyMove.X * maxReach), leftYPos, currentZ_Left)
-			* CFrame.Angles(math.rad(leftJoyMove.Y * 65), math.rad(-leftJoyMove.X * 50), math.rad(-leftJoyMove.X * 35))
+	for i = 1, #arms do
+		local arm = arms[i]
+		if arm.handCF and arm.joint and arm.joint.Part0 then
+			local shoulderWorld = (arm.joint.Part0.CFrame * arm.joint.C0).Position
+			updateArmPreview(arm, rootCF:PointToObjectSpace(shoulderWorld), rootCF:PointToObjectSpace(arm.handCF.Position))
+		end
+	end
+end))
 
-		rightHandCF = rootCF
-			* CFrame.new(1.2 + (rightJoyMove.X * maxReach), rightYPos, currentZ_Right)
-			* CFrame.Angles(math.rad(rightJoyMove.Y * 65), math.rad(-rightJoyMove.X * 50), math.rad(rightJoyMove.X * 35))
+-- ===== Recherche d'une cible proche pour toucher / taper / pointer plus facilement =====
+local function findTargetPoint(originPos, aimDir)
+	local bestPos = nil
+	local bestScore = math.huge
 
-		updateLocalPOV()
+	for _, model in ipairs(workspace:GetChildren()) do
+		if model:IsA("Model") and model ~= char then
+			local targetHum = model:FindFirstChildOfClass("Humanoid")
+			local targetPart = model:FindFirstChild("UpperTorso")
+				or model:FindFirstChild("Torso")
+				or model:FindFirstChild("Head")
+				or model:FindFirstChild("HumanoidRootPart")
 
-		local currentTime = os.clock()
-		if isVRAvailable and updateInputsRemote and (currentTime - lastSendTime >= SEND_INTERVAL) then
-			lastSendTime = currentTime
+			if targetHum and targetHum.Health > 0 and targetPart and targetPart:IsA("BasePart") then
+				local toTarget = targetPart.Position - originPos
+				local dist = toTarget.Magnitude
+				if dist > 0.25 and dist <= PORTEE_CIBLE then
+					local dir = toTarget.Unit
+					local align = aimDir:Dot(dir)
+					if align > 0.45 then
+						local score = dist * (1.35 - align)
+						if score < bestScore then
+							bestScore = score
+							bestPos = targetPart.Position
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPos
+end
+
+-- ===== Personnage =====
+local function armLength(character, side)
+	local upper = character:FindFirstChild(side .. "UpperArm")
+	local lower = character:FindFirstChild(side .. "LowerArm")
+	if not (upper and lower) then return 1.5 end
+
+	local sAtt = upper:FindFirstChild(side .. "ShoulderRigAttachment")
+	local eAtt1 = upper:FindFirstChild(side .. "ElbowRigAttachment")
+	local eAtt2 = lower:FindFirstChild(side .. "ElbowRigAttachment")
+	local wAtt = lower:FindFirstChild(side .. "WristRigAttachment")
+
+	if sAtt and eAtt1 and eAtt2 and wAtt then
+		local a = sAtt.Position - eAtt1.Position
+		local b = eAtt2.Position - wAtt.Position
+		return math.max(a.Magnitude + b.Magnitude, 0.8)
+	end
+	return 1.5
+end
+
+local function onCharacter(newChar)
+	if not active then return end
+	char, root, lowerTorsoRoot, neck, waist = newChar, nil, nil, nil, nil
+	leftHip, rightHip, leftKnee, rightKnee = nil, nil, nil, nil
+	unlockMouse()
+	clearPreview()
+	hum = newChar:WaitForChild("Humanoid")
+	local newRoot = newChar:WaitForChild("HumanoidRootPart")
+	local head = newChar:WaitForChild("Head")
+
+	if not player:HasAppearanceLoaded() then
+		player.CharacterAppearanceLoaded:Wait()
+	end
+	if not active or char ~= newChar then return end
+
+	for i = 1, #arms do
+		local arm = arms[i]
+		arm.length = armLength(newChar, arm.name)
+		arm.joint = newChar:FindFirstChild(arm.name .. " Shoulder", true) or newChar:FindFirstChild(arm.name .. "Shoulder", true)
+		arm.elbowJoint = newChar:FindFirstChild(arm.name .. "Elbow", true)
+		arm.wristJoint = newChar:FindFirstChild(arm.name .. "Wrist", true)
+		arm.handCF, arm.sentHandCF = nil, nil
+		arm.targetRaise, arm.targetSpread = 0, 0
+		arm.raise, arm.spread = 0, 0
+		arm.targetReachMult, arm.reachMult = 1.0, 1.0
+		arm.pos, arm.vel = Vector3.zero, Vector3.zero
+		arm.smoothElbowAngle = 0
+		arm.smoothWristPitch = 0
+		arm.smoothWristRoll = 0
+		arm.strikeTimer = 0
+		arm.held = false
+	end
+	lowerTorsoRoot = newChar:FindFirstChild("Root", true)
+	neck = newChar:FindFirstChild("Neck", true)
+	waist = newChar:FindFirstChild("Waist", true)
+	leftHip = newChar:FindFirstChild("LeftHip", true)
+	rightHip = newChar:FindFirstChild("RightHip", true)
+	leftKnee = newChar:FindFirstChild("LeftKnee", true)
+	rightKnee = newChar:FindFirstChild("RightKnee", true)
+
+	local heightScale = hum:FindFirstChild("BodyHeightScale")
+	scale = (heightScale and heightScale.Value and heightScale.Value > 0) and heightScale.Value or 1
+	eyeHeight = math.max(head.Position.Y - newRoot.Position.Y + head.Size.Y / 4, 0.5)
+	crouched = false
+	seated = false
+	shiftHeld = false
+	altHeld = false
+	extendHeld = false
+	retractHeld = false
+	zoomInHeld = false
+	zoomOutHeld = false
+	lookAroundMode = false
+	headTouchMode = false
+	frontArmsMode = false
+	crouchTargetLevel = ACCROUPI_DEFAUT
+	crouchAmount = 0
+	seatAmount = 0
+	presetMode = nil
+	lastYaw = 0
+	yawVelocity = 0
+	smoothHeadPitch, smoothHeadYawLag, smoothHeadRoll = 0, 0, 0
+	sentHeadCF, lastHeadCFrame = nil, nil
+	cachedTargetPos = nil
+	targetScanTimer = 0
+	hum.AutoRotate = true
+
+	if replicationReady and (replicationReady:IsA("RemoteEvent") or replicationReady:IsA("UnreliableRemoteEvent")) then
+		pcall(replicationReady.FireServer, replicationReady)
+	end
+
+	if frame.Visible then
+		task.spawn(buildPreview, newChar)
+	end
+	root = newRoot
+end
+
+table.insert(connections, player.CharacterAdded:Connect(onCharacter))
+if player.Character then
+	task.spawn(onCharacter, player.Character)
+end
+
+local function togglePreset(modeName)
+	if presetMode == modeName then
+		presetMode = nil
+	else
+		presetMode = modeName
+		frontArmsMode = false
+		headTouchMode = false
+	end
+end
+
+local function triggerStrike()
+	local chosen = right.held and right or (left.held and left or right)
+	chosen.strikeTimer = DUREE_COUP
+	chosen.strikeDir = chosen.side
+	presetMode = nil
+end
+
+-- ===== Touches (I = Zoom, O = Dézoom, molette non interceptée) =====
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
+	if not active or processed then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		clicking = true
+		presetMode = nil
+		frontArmsMode = false
+	elseif input.KeyCode == Enum.KeyCode.I then
+		zoomInHeld = true
+	elseif input.KeyCode == Enum.KeyCode.O then
+		zoomOutHeld = true
+	elseif input.KeyCode == Enum.KeyCode.LeftShift then
+		shiftHeld = true
+	elseif input.KeyCode == Enum.KeyCode.LeftAlt then
+		altHeld = true
+	elseif input.KeyCode == Enum.KeyCode.K then
+		extendHeld = true
+	elseif input.KeyCode == Enum.KeyCode.L then
+		retractHeld = true
+	elseif input.KeyCode == Enum.KeyCode.G then
+		triggerStrike()
+	elseif input.KeyCode == Enum.KeyCode.P then
+		togglePreset("Point")
+	elseif input.KeyCode == Enum.KeyCode.B then
+		seated = not seated
+		if seated then crouched = false end
+	elseif input.KeyCode == Enum.KeyCode.T then
+		lookAroundMode = not lookAroundMode
+	elseif input.KeyCode == Enum.KeyCode.H then
+		headTouchMode = not headTouchMode
+		if headTouchMode then
+			presetMode = nil
+			frontArmsMode = false
+		end
+	elseif input.KeyCode == Enum.KeyCode.U then
+		frontArmsMode = not frontArmsMode
+		if frontArmsMode then
+			presetMode = nil
+			headTouchMode = false
+		end
+	elseif input.KeyCode == Enum.KeyCode.F then
+		bending = true
+	elseif input.KeyCode == Enum.KeyCode.KeypadOne then
+		togglePreset("Hug")
+	elseif input.KeyCode == Enum.KeyCode.KeypadTwo then
+		togglePreset("Wave")
+	elseif input.KeyCode == Enum.KeyCode.KeypadThree then
+		togglePreset("Dab")
+	elseif input.KeyCode == Enum.KeyCode.KeypadFour then
+		togglePreset("Floss")
+	elseif input.KeyCode == Enum.KeyCode.KeypadFive then
+		togglePreset("Bounce")
+	elseif input.KeyCode == Enum.KeyCode.KeypadSix then
+		togglePreset("Clap")
+	elseif input.KeyCode == Enum.KeyCode.KeypadSeven then
+		togglePreset("Victory")
+	elseif input.KeyCode == Enum.KeyCode.KeypadEight then
+		togglePreset("Dance")
+	elseif input.KeyCode == Enum.KeyCode.KeypadNine then
+		togglePreset("Flex")
+	elseif input.KeyCode == Enum.KeyCode.C then
+		crouched = not crouched
+		if crouched then
+			seated = false
+			crouchTargetLevel = math.clamp(crouchTargetLevel, ACCROUPI_MIN, ACCROUPI_MAX)
+		end
+	elseif input.KeyCode == Enum.KeyCode.V then
+		frame.Visible = not frame.Visible
+		if frame.Visible and char and previewChar ~= char then
+			task.spawn(buildPreview, char)
+		end
+	elseif input.KeyCode == Enum.KeyCode.X then
+		presetMode = nil
+		crouched = false
+		seated = false
+		shiftHeld = false
+		altHeld = false
+		extendHeld = false
+		retractHeld = false
+		zoomInHeld = false
+		zoomOutHeld = false
+		lookAroundMode = false
+		headTouchMode = false
+		frontArmsMode = false
+		crouchTargetLevel = ACCROUPI_DEFAUT
+		for i = 1, #arms do
+			local arm = arms[i]
+			arm.targetRaise, arm.targetSpread = 0, 0
+			arm.raise, arm.spread = 0, 0
+			arm.targetReachMult, arm.reachMult = 1.0, 1.0
+			arm.vel = Vector3.zero
+			arm.strikeTimer = 0
+		end
+	else
+		for i = 1, #arms do
+			local arm = arms[i]
+			if input.KeyCode == arm.key then
+				arm.held = true
+				presetMode = nil
+				frontArmsMode = false
+			end
+		end
+	end
+end))
+
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	if not active then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		clicking = false
+	elseif input.KeyCode == Enum.KeyCode.I then
+		zoomInHeld = false
+	elseif input.KeyCode == Enum.KeyCode.O then
+		zoomOutHeld = false
+	elseif input.KeyCode == Enum.KeyCode.LeftShift then
+		shiftHeld = false
+	elseif input.KeyCode == Enum.KeyCode.LeftAlt then
+		altHeld = false
+	elseif input.KeyCode == Enum.KeyCode.K then
+		extendHeld = false
+	elseif input.KeyCode == Enum.KeyCode.L then
+		retractHeld = false
+	elseif input.KeyCode == Enum.KeyCode.F then
+		bending = false
+	end
+	for i = 1, #arms do
+		local arm = arms[i]
+		if input.KeyCode == arm.key then
+			arm.held = false
+			if not GARDER_POSE then
+				arm.targetRaise, arm.targetSpread = 0, 0
+			end
+		end
+	end
+end))
+
+-- ===== Souris, Zoom (I/O) et Caméra =====
+RunService:BindToRenderStep("FakeVR_Mouse", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	if not active then return end
+	dt = math.min(dt, 1 / 30)
+	local camera = workspace.CurrentCamera
+
+	if zoomInHeld or zoomOutHeld then
+		local dir = (zoomInHeld and -1 or 0) + (zoomOutHeld and 1 or 0)
+		if dir ~= 0 then
+			local targetDist = math.clamp(player.CameraMaxZoomDistance + dir * VITESSE_ZOOM * dt, ZOOM_MIN, ZOOM_MAX)
+			player.CameraMinZoomDistance = math.clamp(targetDist, ZOOM_MIN, ZOOM_MAX)
+			player.CameraMaxZoomDistance = math.clamp(targetDist, ZOOM_MIN, ZOOM_MAX)
+			if camera and root then
+				local camPos = camera.CFrame.Position
+				local lookVec = camera.CFrame.LookVector
+				local newDist = math.clamp((camPos - root.Position).Magnitude + dir * VITESSE_ZOOM * dt, ZOOM_MIN, ZOOM_MAX)
+				camera.CFrame = CFrame.lookAt(root.Position - lookVec * newDist, root.Position - lookVec * newDist + lookVec)
+			end
+		end
+	end
+
+	local canMove = root and root.Parent and hum and hum.Health > 0 and not hum.Sit
+	local anyHeld = canMove and (left.held or right.held)
+	local adjustingReach = canMove and shiftHeld
+	local adjustingCrouch = canMove and crouched and altHeld
+	local lockCamera = anyHeld or adjustingReach or adjustingCrouch
+
+	if lockCamera then
+		if not frozenRotation and camera then
+			frozenRotation = camera.CFrame.Rotation
+			frozenOffset = camera.CFrame.Position - root.Position
+		end
+		if camera and frozenRotation and frozenOffset then
+			camera.CFrame = CFrame.new(root.Position + frozenOffset) * frozenRotation
+		end
+
+		if UserInputService.MouseBehavior == Enum.MouseBehavior.Default then
 			pcall(function()
-				updateInputsRemote:FireServer(headCF, leftHandCF, rightHandCF)
+				UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
 			end)
+			mouseLockedByUs = true
 		end
+
+		local delta = UserInputService:GetMouseDelta()
+		if adjustingCrouch then
+			crouchTargetLevel = math.clamp(
+				crouchTargetLevel + delta.Y * 0.004,
+				ACCROUPI_MIN,
+				ACCROUPI_MAX
+			)
+		elseif adjustingReach then
+			adjustArmsReach(-delta.Y * SENSIBILITE_PORTEE)
+		end
+
+		for i = 1, #arms do
+			local arm = arms[i]
+			if arm.held and not adjustingReach and not adjustingCrouch then
+				arm.targetRaise = math.clamp(arm.targetRaise - delta.Y * SENSIBILITE, -0.35, MAX_RAISE)
+				arm.targetSpread = math.clamp(arm.targetSpread - delta.X * SENSIBILITE * arm.side, -0.45, 1.35)
+			end
+		end
+	else
+		unlockMouse()
+	end
+
+	if canMove then
+		if extendHeld then
+			adjustArmsReach(VITESSE_PORTEE_TOUCHES * dt)
+		elseif retractHeld then
+			adjustArmsReach(-VITESSE_PORTEE_TOUCHES * dt)
+		end
+	end
+
+	local alpha = smooth(LISSAGE_SOURIS, dt)
+	local reachAlpha = smooth(18, dt)
+	for i = 1, #arms do
+		local arm = arms[i]
+		arm.raise += (arm.targetRaise - arm.raise) * alpha
+		arm.spread += (arm.targetSpread - arm.spread) * alpha
+		arm.reachMult += (arm.targetReachMult - arm.reachMult) * reachAlpha
 	end
 end)
 
--- ==========================================
--- Prediction locale des Motor6D
--- ==========================================
-RunService.Stepped:Connect(function()
-	local char = player.Character
-	if not char then return end
+local function applyJointRotation(joint, worldRotation)
+	if joint and joint.Part0 and joint.Part1 then
+		local base = (joint.Part0.CFrame * joint.C0).Rotation
+		joint.Transform = base:Inverse() * worldRotation * joint.C1.Rotation
+	end
+end
 
-	local neck = char:FindFirstChild("Neck", true)
-	local leftShoulder = char:FindFirstChild("Left Shoulder", true) or char:FindFirstChild("LeftShoulder", true)
-	local rightShoulder = char:FindFirstChild("Right Shoulder", true) or char:FindFirstChild("RightShoulder", true)
+-- ===== Envoi réseau optimisé =====
+local function hasMoved(current, sent)
+	if not current then return false end
+	return not sent
+		or (current.Position - sent.Position).Magnitude > SEUIL_POSITION
+		or current.LookVector:Dot(sent.LookVector) < SEUIL_ANGLE
+		or current.UpVector:Dot(sent.UpVector) < SEUIL_ANGLE
+end
+
+local function replicate(dt, headCFrame, speed)
+	if not (updateInputs and updateInputs.Parent and (updateInputs:IsA("RemoteEvent") or updateInputs:IsA("UnreliableRemoteEvent"))) then return end
+
+	sendTimer += dt
+	if sendTimer < INTERVALLE_ENVOI then return end
+	sendTimer %= INTERVALLE_ENVOI
+
+	local now = os.clock()
+	if now - lastSendTime < BATTEMENT
+		and not hasMoved(headCFrame, sentHeadCF)
+		and not hasMoved(left.handCF, left.sentHandCF)
+		and not hasMoved(right.handCF, right.sentHandCF) then
+		return
+	end
+
+	lastSendTime = now
+	sentHeadCF, left.sentHandCF, right.sentHandCF = headCFrame, left.handCF, right.handCF
+	lastUpdateTime = math.max(now, lastUpdateTime + 0.001)
+
+	netPayload.HeadCFrame = headCFrame
+	netPayload.LeftHandCFrame = left.handCF
+	netPayload.RightHandCFrame = right.handCF
+	netPayload.CurrentWalkspeed = speed
+	netPayload.UpdateTime = lastUpdateTime
+
+	pcall(updateInputs.FireServer, updateInputs, netPayload)
+end
+
+-- ===== Pose du corps + Mouvement de tête réaliste =====
+table.insert(connections, RunService.PreSimulation:Connect(function(dt)
+	if not active then return end
+	if not (root and root.Parent and hum) or hum.Health <= 0 or hum.Sit then
+		unlockMouse()
+		return
+	end
+	dt = math.min(dt, 1 / 30)
+	local now = os.clock()
+	local anyHeld = left.held or right.held
+	local bothRaising = clicking and (not anyHeld) and (presetMode == nil) and (not frontArmsMode)
+
+	local velocity = root.AssemblyLinearVelocity
+	local speed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+	walkAmount += (math.clamp(speed / 16, 0, 1) - walkAmount) * smooth(10, dt)
+	walkPhase += dt * speed * 0.55
+
+	local desiredCrouch = crouched and math.clamp(crouchTargetLevel, ACCROUPI_MIN, ACCROUPI_MAX) or 0
+	crouchAmount += (desiredCrouch - crouchAmount) * smooth(14, dt)
+	seatAmount += ((seated and 1 or 0) - seatAmount) * smooth(10, dt)
+
+	local camera = workspace.CurrentCamera
+	local look = camera and camera.CFrame.LookVector or Vector3.new(0, 0, -1)
+	local yaw = math.atan2(-look.X, -look.Z)
+	local rawPitch = math.clamp(math.asin(math.clamp(look.Y, -1, 1)), -DEG_35, DEG_35)
+
+	local deltaYaw = math.atan2(math.sin(yaw - lastYaw), math.cos(yaw - lastYaw))
+	lastYaw = yaw
+	local targetYawVel = math.clamp(deltaYaw / math.max(dt, 0.001), -4, 4)
+	yawVelocity += (targetYawVel - yawVelocity) * smooth(14, dt)
+
+	local scanYaw, scanPitch = 0, 0
+	if lookAroundMode then
+		-- Regard naturel : léger balayage asymétrique + micro-pause organique
+		scanYaw = math.sin(now * 1.15) * 0.34 + math.sin(now * 0.43 + 0.8) * 0.14
+		scanPitch = math.sin(now * 1.75) * 0.07 - math.abs(math.cos(now * 0.6)) * 0.03
+	end
+
+	local bounceWave = (presetMode == "Bounce") and math.abs(math.sin(now * 7.5)) or 0
+	local flossPhase = now * 8.2
+	local flossWave = (presetMode == "Floss") and math.sin(flossPhase) or 0
+	local danceWave = (presetMode == "Dance") and math.sin(now * 6.8) or 0
+	local dabTilt = (presetMode == "Dab") and 0.48 or 0
+
+	local breathing = math.sin(now * 1.8)
+	local crouchFactor = math.clamp(crouchAmount / ACCROUPI_MAX, 0, 1)
+
+	-- Suivi de tête organique : léger retard + inclinaison naturelle (roll) selon vitesse de rotation et marche
+	local headAlpha = smooth(SOUPLESSE_TETE, dt)
+	local desiredPitch = rawPitch + scanPitch + breathing * 0.014 - crouchFactor * 0.05
+	local desiredYawLag = scanYaw * 0.58 - math.clamp(yawVelocity * 0.045, -0.22, 0.22)
+	local desiredRoll = math.cos(walkPhase) * 0.022 * walkAmount
+		- math.clamp(yawVelocity * 0.026, -0.14, 0.14)
+		+ scanYaw * 0.10
+		+ dabTilt
+		+ flossWave * 0.10
+		+ danceWave * 0.08
+
+	smoothHeadPitch += (desiredPitch - smoothHeadPitch) * headAlpha
+	smoothHeadYawLag += (desiredYawLag - smoothHeadYawLag) * headAlpha
+	smoothHeadRoll += (desiredRoll - smoothHeadRoll) * headAlpha
+
+	local bob = math.sin(walkPhase * 2) * 0.045 * walkAmount + breathing * 0.012 + bounceWave * 0.24 + math.abs(flossWave) * 0.08 + math.abs(danceWave) * 0.07
+	local totalLowerDrop = crouchAmount * 0.52 + seatAmount * ASSIS_HAUTEUR * 0.55 + bounceWave * 0.16
+	local eyes = root.Position + Vector3.new(0, eyeHeight - totalLowerDrop * scale + bob, 0)
+	local bodyYaw = yaw + scanYaw * 0.28 + flossWave * 0.28 + danceWave * 0.22
+	local body = CFrame.new(eyes) * CFrame.Angles(0, bodyYaw, 0)
+	local headCFrame = body * CFrame.Angles(smoothHeadPitch, smoothHeadYawLag, smoothHeadRoll)
+
+	local hipFlex = math.min(-crouchFactor * 0.95, -seatAmount * 1.48) - bounceWave * 0.24
+	local kneeFlex = math.max(crouchFactor * 1.58, seatAmount * 1.52) + bounceWave * 0.42
+	local stride = math.sin(walkPhase) * 0.35 * walkAmount * (1 - seatAmount * 0.85) + flossWave * 0.25 + danceWave * 0.22
+	if lowerTorsoRoot then
+		lowerTorsoRoot.Transform = CFrame.new(
+			(flossWave * 0.22 + danceWave * 0.16) * scale,
+			-(crouchFactor * 0.40 + seatAmount * 0.42 + bounceWave * 0.12) * scale,
+			-(crouchFactor * 0.11 + seatAmount * 0.14) * scale
+		)
+	end
+	if leftHip then
+		leftHip.Transform = CFrame.Angles(hipFlex + stride, 0, flossWave * 0.10)
+	end
+	if rightHip then
+		rightHip.Transform = CFrame.Angles(hipFlex - stride, 0, flossWave * 0.10)
+	end
+	if leftKnee then
+		leftKnee.Transform = CFrame.Angles(kneeFlex + math.max(0, -math.cos(walkPhase)) * 0.35 * walkAmount * (1 - seatAmount * 0.85), 0, 0)
+	end
+	if rightKnee then
+		rightKnee.Transform = CFrame.Angles(kneeFlex + math.max(0, -math.cos(walkPhase)) * 0.35 * walkAmount * (1 - seatAmount * 0.85), 0, 0)
+	end
+
+	if waist and waist.Part0 then
+		local torsoLean = rawPitch * 0.08 + crouchFactor * 0.14 + seatAmount * 0.06 + math.sin(walkPhase) * 0.02 * walkAmount + bounceWave * 0.12
+		local torsoTwist = math.sin(walkPhase) * 0.05 * walkAmount - yawVelocity * 0.03 + scanYaw * 0.18 + flossWave * 0.42 + danceWave * 0.32
+		applyJointRotation(waist, body.Rotation * CFrame.Angles(torsoLean, torsoTwist, smoothHeadRoll * 0.45))
+	end
+
+	local pointingArm = left.held and left or right
+
+	targetScanTimer += dt
+	local shouldScanTarget = (FORCE_AIMANT_CIBLE > 0) and (targetScanTimer >= INTERVALLE_CIBLE)
+	if shouldScanTarget then
+		targetScanTimer %= INTERVALLE_CIBLE
+	end
+
+	for i = 1, #arms do
+		local arm = arms[i]
+		if arm.strikeTimer > 0 then
+			arm.strikeTimer = math.max(0, arm.strikeTimer - dt)
+		end
+
+		local activeArm = arm.held or not anyHeld
+		local asymOffset = (arm == right) and 0.05 or -0.03
+		local asymPhase = (arm == right) and 0.45 or 0
+
+		local gazeFollow = activeArm and (rawPitch * 0.32) or 0
+		local raise = arm.raise + 0.30 + asymOffset + crouchFactor * 0.12 + gazeFollow + bounceWave * 0.22
+		local spread = arm.spread + 0.14
+		local bendGoal = ((bending and activeArm) and 1 or 0) + 0.24
+
+		if bothRaising then
+			raise = math.max(raise, DEG_82 + asymOffset + rawPitch * 0.25 + math.sin(now * 2.2 + asymPhase) * 0.035)
+			spread = math.max(spread, 0.14 + ((arm == right) and 0.04 or 0))
+			bendGoal = math.max(bendGoal, 0.26 + ((arm == left) and 0.05 or 0))
+		elseif clicking and activeArm then
+			raise = math.max(raise, DEG_82 + rawPitch * 0.25)
+		end
+
+		local strikeBoost = 0
+		if arm.strikeTimer > 0 then
+			local p = 1 - (arm.strikeTimer / DUREE_COUP)
+			local arc = math.sin(p * math.pi)
+			raise = math.max(raise, DEG_88 + rawPitch * 0.25)
+			spread = spread * (1 - arc * 0.55) + (p - 0.5) * 0.22 * arm.strikeDir
+			bendGoal = bendGoal * (1 - arc * 0.65) + 0.15
+			strikeBoost = arc * 0.45
+		end
+
+		if presetMode == "Hug" then
+			local hugPulse = math.sin(now * 3.5) * 0.12
+			raise = DEG_82 + hugPulse
+			spread = -0.35 + math.cos(now * 3.5) * 0.12
+			bendGoal = 0.85
+		elseif presetMode == "Wave" then
+			if arm == right then
+				local waveMotion = math.sin(now * 10.5) * 0.55
+				raise = DEG_142 + waveMotion * 0.35
+				spread = 0.55 + waveMotion * 0.75
+				bendGoal = 0.45
+			else
+				raise = DEG_22 + breathing * 0.2
+				spread = 0.22
+				bendGoal = 0.25
+			end
+		elseif presetMode == "Dab" then
+			if arm == right then
+				raise = DEG_148
+				spread = -0.85
+				bendGoal = 0.05
+			else
+				raise = DEG_132
+				spread = -0.78
+				bendGoal = 1.0
+			end
+		elseif presetMode == "Floss" then
+			local sideOsc = math.sin(flossPhase + ((arm == right) and 0 or math.pi))
+			raise = DEG_68 + sideOsc * 0.45
+			spread = 0.45 + sideOsc * 0.95
+			bendGoal = 0.55 - sideOsc * 0.35
+		elseif presetMode == "Bounce" then
+			raise = DEG_48 + bounceWave * 0.65
+			spread = 0.35 + math.sin(now * 7.5) * 0.22
+			bendGoal = 0.65 - bounceWave * 0.35
+		elseif presetMode == "Clap" then
+			local clapPulse = math.abs(math.sin(now * 9.0))
+			raise = DEG_85 + clapPulse * 0.15
+			spread = -0.55 * clapPulse + 0.12
+			bendGoal = 0.75 - clapPulse * 0.25
+		elseif presetMode == "Victory" then
+			local vicWave = math.sin(now * 5.0) * 0.15
+			raise = DEG_165 + vicWave
+			spread = 0.58 + vicWave
+			bendGoal = 0.12
+		elseif presetMode == "Dance" then
+			local dir = (arm == right) and 1 or -1
+			local osc = math.sin(now * 6.8 + ((arm == right) and 0 or math.pi))
+			raise = DEG_95 + osc * 0.85 * dir
+			spread = 0.45 + math.cos(now * 6.8) * 0.55
+			bendGoal = 0.45 + math.abs(osc) * 0.4
+		elseif presetMode == "Flex" then
+			raise = DEG_112 + math.sin(now * 4.0) * 0.08
+			spread = 0.72
+			bendGoal = 0.95
+		elseif presetMode == "Point" then
+			if arm == pointingArm then
+				raise = DEG_88 + rawPitch * 0.35
+				spread = 0.08
+				bendGoal = 0.05
+				strikeBoost = math.max(strikeBoost, 0.25)
+			else
+				raise = DEG_16 + breathing * 0.15
+				spread = 0.18
+				bendGoal = 0.28
+			end
+		elseif frontArmsMode then
+			raise = DEG_64 + asymOffset * 0.5 + breathing * 0.06
+			spread = 0.18
+			bendGoal = 0.78
+		elseif headTouchMode then
+			if arm == right then
+				raise = DEG_142 + math.sin(now * 7) * 0.08
+				spread = 0.28 + math.cos(now * 6) * 0.06
+				bendGoal = 0.92
+			else
+				raise = DEG_16 + breathing * 0.18
+				spread = 0.18
+				bendGoal = 0.25
+			end
+		end
+
+		local goal = Vector3.new(raise, spread, bendGoal)
+		local accel = (goal - arm.pos) * RAIDEUR - arm.vel * AMORTI
+		arm.vel += accel * dt
+		if arm.vel.Magnitude > VITESSE_MAX_BRAS then
+			arm.vel = arm.vel.Unit * VITESSE_MAX_BRAS
+		end
+		arm.pos += arm.vel * dt
+
+		local bendFactor = math.clamp(arm.pos.Z, 0, 1)
+		local turnLag = -yawVelocity * 0.065 * (arm.held and 0.15 or 1)
+
+		local shoulderPos = body:PointToWorldSpace(Vector3.new(arm.side * 0.95, -1.08, 0.15) * scale)
+		local reach = arm.length * arm.reachMult * (1.02 - 0.34 * bendFactor + strikeBoost)
+		local aimDir = (body.Rotation * CFrame.Angles(0, turnLag, -(arm.pos.Y * 0.95 + 0.08) * arm.side) * CFrame.Angles(arm.pos.X + breathing * 0.022, 0, 0))
+			:VectorToWorldSpace(Vector3.new(0, -1, 0))
+
+		if FORCE_AIMANT_CIBLE > 0 and (arm.held or clicking or arm.strikeTimer > 0 or (presetMode == "Point" and arm == pointingArm)) then
+			if shouldScanTarget then
+				cachedTargetPos = findTargetPoint(shoulderPos, aimDir)
+			end
+			if cachedTargetPos then
+				local toTarget = (cachedTargetPos - shoulderPos).Unit
+				aimDir = aimDir:Lerp(toTarget, FORCE_AIMANT_CIBLE).Unit
+			end
+		end
+
+		local targetHandPos = shoulderPos + aimDir * reach
+
+		local midPoint = shoulderPos:Lerp(targetHandPos, 0.52)
+		local poleOffset = body:VectorToWorldSpace(Vector3.new(
+			arm.side * (0.18 + bendFactor * 0.16),
+			-(0.20 + bendFactor * 0.28) - strikeBoost * 0.12,
+			0.16 + bendFactor * 0.14 + strikeBoost * 0.18
+		) * scale)
+		local elbowPos = midPoint + poleOffset
+
+		local toElbow = (elbowPos - shoulderPos)
+		local upperRot = (toElbow.Magnitude > 0.001)
+			and (CFrame.lookAt(shoulderPos, elbowPos) * CFrame.Angles(HALF_PI, 0, 0)).Rotation
+			or body.Rotation
+
+		local toHand = (targetHandPos - elbowPos)
+		local elbowRot = (toHand.Magnitude > 0.001)
+			and (CFrame.lookAt(elbowPos, targetHandPos) * CFrame.Angles(HALF_PI, 0, 0)).Rotation
+			or upperRot
+
+		local targetElbowAngle = math.clamp(bendFactor * 1.25, 0, 1.6)
+		local targetWristPitch = -targetElbowAngle * 0.32 + rawPitch * 0.22 + strikeBoost * 0.25
+		local targetWristRoll = -arm.side * (0.15 + bendFactor * 0.18)
+
+		local limbAlpha = smooth(INERTIE_MEMBRE, dt)
+		arm.smoothElbowAngle += (targetElbowAngle - arm.smoothElbowAngle) * limbAlpha
+		arm.smoothWristPitch += (targetWristPitch - arm.smoothWristPitch) * limbAlpha
+		arm.smoothWristRoll += (targetWristRoll - arm.smoothWristRoll) * limbAlpha
+
+		local wristRot = elbowRot * CFrame.Angles(arm.smoothWristPitch, 0, arm.smoothWristRoll)
+
+		arm.handCF = CFrame.new(targetHandPos) * wristRot * CFrame.Angles(-HALF_PI, 0, 0)
+
+		applyJointRotation(arm.joint, upperRot)
+		if arm.elbowJoint then
+			arm.elbowJoint.Transform = CFrame.Angles(arm.smoothElbowAngle, 0, -arm.side * bendFactor * 0.15)
+		end
+		if arm.wristJoint then
+			arm.wristJoint.Transform = CFrame.Angles(arm.smoothWristPitch, 0, arm.smoothWristRoll)
+		end
+	end
 
 	if neck and neck.Part0 then
-		local targetLocal = neck.Part0.CFrame:ToObjectSpace(headCF)
-		neck.Transform = neck.C0:Inverse() * targetLocal * neck.C1
+		applyJointRotation(neck, headCFrame.Rotation * CFrame.Angles(-(crouchAmount + seatAmount) * 0.05, 0, 0))
 	end
-	if leftShoulder and leftShoulder.Part0 then
-		local targetLocal = leftShoulder.Part0.CFrame:ToObjectSpace(leftHandCF)
-		leftShoulder.Transform = leftShoulder.C0:Inverse() * targetLocal * leftShoulder.C1
+
+	lastHeadCFrame = headCFrame
+	replicate(dt, headCFrame, speed)
+end))
+
+_G.FakeVR_Cleanup = function()
+	active = false
+	stopTutorialUI()
+	pcall(function()
+		RunService:UnbindFromRenderStep("FakeVR_Mouse")
+	end)
+	for i = 1, #connections do
+		pcall(function() connections[i]:Disconnect() end)
 	end
-	if rightShoulder and rightShoulder.Part0 then
-		local targetLocal = rightShoulder.Part0.CFrame:ToObjectSpace(rightHandCF)
-		rightShoulder.Transform = rightShoulder.C0:Inverse() * targetLocal * rightShoulder.C1
+	table.clear(connections)
+	unlockMouse()
+	if gui then
+		pcall(function() gui:Destroy() end)
 	end
-end)
+	if tutoGui then
+		pcall(function() tutoGui:Destroy() end)
+	end
+	_G.FakeVR_Cleanup = nil
+end
