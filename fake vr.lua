@@ -5,7 +5,7 @@
 -- G : coup / poussée naturelle vers l'avant (avec aide sur cible proche)
 -- P (toggle) : pointer du doigt   |   B (toggle) : s'asseoir   |   T (toggle) : regarder autour
 -- H (toggle) : geste main vers la tête   |   U (toggle) : poser les bras devant soi
--- Numpad1..9 : Câlin, Coucou, Dab, Floss, Bounce, Clap, Victoire, Danse, Flex
+-- Numpad0 ou Delete (Supp) : Shadow Box   |   Numpad1..9 : emotes (ou via Settings -> Emotes)
 -- C (toggle) + LeftAlt + souris Y : s'accroupir à la hauteur voulue (avec limite)
 -- X : tout réinitialiser   |   V : aperçu (caché par défaut)
 
@@ -27,9 +27,9 @@ local connections = {}
 local SENSIBILITE = 0.007
 local SENSIBILITE_PORTEE = 0.0045
 local LISSAGE_SOURIS = 40
-local RAIDEUR, AMORTI = 310, 26
-local VITESSE_MAX_BRAS = 18.0
-local INERTIE_MEMBRE = 22.0
+local RAIDEUR, AMORTI = 340, 24
+local VITESSE_MAX_BRAS = 22.0
+local INERTIE_MEMBRE = 26.0
 local SOUPLESSE_TETE = 16.5
 local INTERVALLE_ENVOI = 1 / 40
 local BATTEMENT = 0.15
@@ -147,6 +147,22 @@ local netPayload = {
 	UpdateTime = 0,
 }
 
+local EMOTE_LIST = {
+	{ id = "ShadowBox", label = "Shadow Box", hint = "Numpad0 / Supp" },
+	{ id = "Wave", label = "Bonjour / Coucou", hint = "Numpad2" },
+	{ id = "TakeTheL", label = "Take The L (Dance)", hint = "Menu" },
+	{ id = "OrangeJustice", label = "Orange Justice (Dance)", hint = "Menu" },
+	{ id = "Hype", label = "Hype Dance", hint = "Menu" },
+	{ id = "Floss", label = "Floss", hint = "Numpad4" },
+	{ id = "Bounce", label = "Bounce / Groove", hint = "Numpad5" },
+	{ id = "Dance", label = "Danse Alternée", hint = "Numpad8" },
+	{ id = "Hug", label = "Câlin", hint = "Numpad1" },
+	{ id = "Dab", label = "Dab", hint = "Numpad3" },
+	{ id = "Clap", label = "Applaudissements", hint = "Numpad6" },
+	{ id = "Victory", label = "Victoire", hint = "Numpad7" },
+	{ id = "Flex", label = "Flex", hint = "Numpad9" },
+}
+
 local function unlockMouse()
 	frozenRotation, frozenOffset = nil, nil
 	if mouseLockedByUs then
@@ -167,7 +183,7 @@ local function adjustArmsReach(deltaMult)
 	end
 end
 
--- ===== UI Moderne : Bienvenue + Tuto Défilant Lent + Settings (Controls & Patch Logs) =====
+-- ===== UI Moderne : Bienvenue + Tuto Défilant Lent + Settings (Controls, Emotes & Patch Logs) =====
 local playerGui = player:WaitForChild("PlayerGui")
 
 local gui = Instance.new("ScreenGui")
@@ -192,11 +208,20 @@ local GUIDE_LINES = table.concat({
 	"• étape 6 : I pour zoomer la caméra, O pour dézoomer",
 	"• étape 7 : G pour frapper / toucher une cible proche, P pour pointer du doigt",
 	"• étape 8 : T regarder autour, H main à la tête, U bras posés devant",
-	"• étape 9 : Numpad 1 à 9 pour les emotes (Câlin, Coucou, Dab, Floss, Bounce, Clap, Victoire, Danse, Flex)",
+	"• étape 9 : Numpad0 / Supp pour Shadow Box, ou ouvrez Settings -> Emotes (fonctionne sans Numpad)",
 	"• étape 10 : X pour tout réinitialiser, V pour afficher/cacher l'aperçu",
 }, "\n\n")
 
 local PATCH_LOGS_TEXT = table.concat({
+	"[v1.7 — Emotes Dynamiques & Mouvement Libre des Bras]",
+	"• Les emotes animent désormais les bras en mouvement continu (plus de pose fixe)",
+	"• Reprise immédiate du contrôle des bras avec E, R, Clic gauche, G ou X",
+	"",
+	"[v1.6 — Onglet Emotes, Shadow Box & Articulations]",
+	"• Ajout de l'onglet Emotes dans Settings (cliquable sans Numpad)",
+	"• Ajout de Shadow Box (Numpad0 / Supp) et danses (Take The L, Orange Justice, Hype)",
+	"• Amélioration des articulations coudes/poignets et gestes de salutation/boxe",
+	"",
 	"[v1.5 — Mouvement de Tête Plus Réaliste]",
 	"• Inertie naturelle du cou et suivi souple du regard sans bloquer la caméra",
 	"• Micro-inclinaisons vivantes à la rotation, respiration et accroupissement",
@@ -352,10 +377,10 @@ scrollText.TextWrapped = true
 scrollText.Text = GUIDE_LINES
 scrollText.Parent = clipArea
 
--- 3. Fenêtre Settings avec onglets Controls & Patch Logs
+-- 3. Fenêtre Settings avec onglets Controls, Emotes & Patch Logs
 local settingsPanel = Instance.new("Frame")
 settingsPanel.Name = "SettingsPanel"
-settingsPanel.Size = UDim2.fromOffset(550, 415)
+settingsPanel.Size = UDim2.fromOffset(560, 430)
 settingsPanel.AnchorPoint = Vector2.new(0.5, 0.5)
 settingsPanel.Position = UDim2.fromScale(0.5, 0.5)
 settingsPanel.BackgroundColor3 = Color3.fromRGB(11, 13, 20)
@@ -407,7 +432,7 @@ settingsTitle.ZIndex = 11
 settingsTitle.Parent = settingsPanel
 
 local tabControlsBtn = Instance.new("TextButton")
-tabControlsBtn.Size = UDim2.fromOffset(105, 28)
+tabControlsBtn.Size = UDim2.fromOffset(96, 28)
 tabControlsBtn.Position = UDim2.fromOffset(18, 52)
 tabControlsBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 66)
 tabControlsBtn.BorderSizePixel = 0
@@ -419,9 +444,22 @@ tabControlsBtn.ZIndex = 12
 tabControlsBtn.Parent = settingsPanel
 Instance.new("UICorner", tabControlsBtn).CornerRadius = UDim.new(0, 8)
 
+local tabEmotesBtn = Instance.new("TextButton")
+tabEmotesBtn.Size = UDim2.fromOffset(92, 28)
+tabEmotesBtn.Position = UDim2.fromOffset(122, 52)
+tabEmotesBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+tabEmotesBtn.BorderSizePixel = 0
+tabEmotesBtn.Font = Enum.Font.GothamBold
+tabEmotesBtn.TextSize = 12
+tabEmotesBtn.TextColor3 = Color3.fromRGB(185, 195, 220)
+tabEmotesBtn.Text = "Emotes"
+tabEmotesBtn.ZIndex = 12
+tabEmotesBtn.Parent = settingsPanel
+Instance.new("UICorner", tabEmotesBtn).CornerRadius = UDim.new(0, 8)
+
 local tabPatchBtn = Instance.new("TextButton")
-tabPatchBtn.Size = UDim2.fromOffset(115, 28)
-tabPatchBtn.Position = UDim2.fromOffset(131, 52)
+tabPatchBtn.Size = UDim2.fromOffset(110, 28)
+tabPatchBtn.Position = UDim2.fromOffset(222, 52)
 tabPatchBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
 tabPatchBtn.BorderSizePixel = 0
 tabPatchBtn.Font = Enum.Font.GothamBold
@@ -467,7 +505,7 @@ settingsScroll.ZIndex = 11
 settingsScroll.Parent = settingsPanel
 
 local settingsContent = Instance.new("TextLabel")
-settingsContent.Size = UDim2.new(1, -12, 0, 610)
+settingsContent.Size = UDim2.new(1, -12, 0, 540)
 settingsContent.Position = UDim2.fromOffset(4, 2)
 settingsContent.BackgroundTransparency = 1
 settingsContent.Font = Enum.Font.GothamMedium
@@ -481,29 +519,87 @@ settingsContent.Text = GUIDE_LINES
 settingsContent.ZIndex = 12
 settingsContent.Parent = settingsScroll
 
-local function setSettingsTab(tabName)
-	if tabName == "PatchLogs" then
-		settingsContent.Text = PATCH_LOGS_TEXT
-		settingsContent.Size = UDim2.new(1, -12, 0, 680)
-		settingsScroll.CanvasSize = UDim2.fromOffset(0, 690)
-		tabPatchBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 66)
-		tabPatchBtn.TextColor3 = Color3.fromRGB(130, 215, 255)
-		tabControlsBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
-		tabControlsBtn.TextColor3 = Color3.fromRGB(185, 195, 220)
+local emotesContainer = Instance.new("Frame")
+emotesContainer.Size = UDim2.new(1, -12, 0, 560)
+emotesContainer.Position = UDim2.fromOffset(4, 2)
+emotesContainer.BackgroundTransparency = 1
+emotesContainer.Visible = false
+emotesContainer.ZIndex = 12
+emotesContainer.Parent = settingsScroll
+
+local emoteGrid = Instance.new("UIGridLayout")
+emoteGrid.CellSize = UDim2.fromOffset(248, 38)
+emoteGrid.CellPadding = UDim2.fromOffset(10, 8)
+emoteGrid.SortOrder = Enum.SortOrder.LayoutOrder
+emoteGrid.Parent = emotesContainer
+
+local function togglePreset(modeName)
+	if presetMode == modeName then
+		presetMode = nil
 	else
+		presetMode = modeName
+		frontArmsMode = false
+		headTouchMode = false
+	end
+end
+
+for i, info in ipairs(EMOTE_LIST) do
+	local btn = Instance.new("TextButton")
+	btn.LayoutOrder = i
+	btn.BackgroundColor3 = Color3.fromRGB(18, 23, 38)
+	btn.BorderSizePixel = 0
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.TextColor3 = Color3.fromRGB(238, 244, 255)
+	btn.Text = info.label .. "  [" .. info.hint .. "]"
+	btn.ZIndex = 13
+	btn.Parent = emotesContainer
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+	table.insert(connections, btn.MouseButton1Click:Connect(function()
+		togglePreset(info.id)
+	end))
+end
+
+local function styleTab(btn, activeTab)
+	btn.BackgroundColor3 = activeTab and Color3.fromRGB(30, 40, 66) or Color3.fromRGB(18, 22, 34)
+	btn.TextColor3 = activeTab and Color3.fromRGB(130, 215, 255) or Color3.fromRGB(185, 195, 220)
+end
+
+local function setSettingsTab(tabName)
+	styleTab(tabControlsBtn, tabName == "Controls")
+	styleTab(tabEmotesBtn, tabName == "Emotes")
+	styleTab(tabPatchBtn, tabName == "PatchLogs")
+
+	if tabName == "Emotes" then
+		settingsContent.Visible = false
+		emotesContainer.Visible = true
+		local rows = math.ceil(#EMOTE_LIST / 2)
+		local h = rows * 46 + 12
+		emotesContainer.Size = UDim2.new(1, -12, 0, h)
+		settingsScroll.CanvasSize = UDim2.fromOffset(0, h + 16)
+	elseif tabName == "PatchLogs" then
+		emotesContainer.Visible = false
+		settingsContent.Visible = true
+		settingsContent.Text = PATCH_LOGS_TEXT
+		settingsContent.Size = UDim2.new(1, -12, 0, 840)
+		settingsScroll.CanvasSize = UDim2.fromOffset(0, 850)
+	else
+		emotesContainer.Visible = false
+		settingsContent.Visible = true
 		settingsContent.Text = GUIDE_LINES
-		settingsContent.Size = UDim2.new(1, -12, 0, 520)
-		settingsScroll.CanvasSize = UDim2.fromOffset(0, 530)
-		tabControlsBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 66)
-		tabControlsBtn.TextColor3 = Color3.fromRGB(130, 215, 255)
-		tabPatchBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
-		tabPatchBtn.TextColor3 = Color3.fromRGB(185, 195, 220)
+		settingsContent.Size = UDim2.new(1, -12, 0, 540)
+		settingsScroll.CanvasSize = UDim2.fromOffset(0, 550)
 	end
 	settingsScroll.CanvasPosition = Vector2.zero
 end
 
 table.insert(connections, tabControlsBtn.MouseButton1Click:Connect(function()
 	setSettingsTab("Controls")
+end))
+
+table.insert(connections, tabEmotesBtn.MouseButton1Click:Connect(function()
+	setSettingsTab("Emotes")
 end))
 
 table.insert(connections, tabPatchBtn.MouseButton1Click:Connect(function()
@@ -950,16 +1046,6 @@ if player.Character then
 	task.spawn(onCharacter, player.Character)
 end
 
-local function togglePreset(modeName)
-	if presetMode == modeName then
-		presetMode = nil
-	else
-		presetMode = modeName
-		frontArmsMode = false
-		headTouchMode = false
-	end
-end
-
 local function triggerStrike()
 	local chosen = right.held and right or (left.held and left or right)
 	chosen.strikeTimer = DUREE_COUP
@@ -967,7 +1053,7 @@ local function triggerStrike()
 	presetMode = nil
 end
 
--- ===== Touches (I = Zoom, O = Dézoom, molette non interceptée) =====
+-- ===== Touches (I = Zoom, O = Dézoom, Numpad0 / Delete = Shadow Box, Numpad1..9) =====
 table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
 	if not active or processed then return end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -1009,6 +1095,8 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, pr
 		end
 	elseif input.KeyCode == Enum.KeyCode.F then
 		bending = true
+	elseif input.KeyCode == Enum.KeyCode.KeypadZero or input.KeyCode == Enum.KeyCode.Delete then
+		togglePreset("ShadowBox")
 	elseif input.KeyCode == Enum.KeyCode.KeypadOne then
 		togglePreset("Hug")
 	elseif input.KeyCode == Enum.KeyCode.KeypadTwo then
@@ -1229,7 +1317,7 @@ local function replicate(dt, headCFrame, speed)
 	pcall(updateInputs.FireServer, updateInputs, netPayload)
 end
 
--- ===== Pose du corps + Mouvement de tête réaliste =====
+-- ===== Pose du corps + Mouvement de tête réaliste + Emotes Dynamiques =====
 table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 	if not active then return end
 	if not (root and root.Parent and hum) or hum.Health <= 0 or hum.Sit then
@@ -1262,7 +1350,6 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 
 	local scanYaw, scanPitch = 0, 0
 	if lookAroundMode then
-		-- Regard naturel : léger balayage asymétrique + micro-pause organique
 		scanYaw = math.sin(now * 1.15) * 0.34 + math.sin(now * 0.43 + 0.8) * 0.14
 		scanPitch = math.sin(now * 1.75) * 0.07 - math.abs(math.cos(now * 0.6)) * 0.03
 	end
@@ -1271,59 +1358,63 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 	local flossPhase = now * 8.2
 	local flossWave = (presetMode == "Floss") and math.sin(flossPhase) or 0
 	local danceWave = (presetMode == "Dance") and math.sin(now * 6.8) or 0
-	local dabTilt = (presetMode == "Dab") and 0.48 or 0
+	local dabPulse = (presetMode == "Dab") and math.sin(now * 6.0) or 0
+	local shadowWave = (presetMode == "ShadowBox") and math.sin(now * 9.5) or 0
+	local lDanceWave = (presetMode == "TakeTheL") and math.sin(now * 6.2) or 0
+	local orangeWave = (presetMode == "OrangeJustice") and math.sin(now * 8.6) or 0
+	local hypeWave = (presetMode == "Hype") and math.sin(now * 7.8) or 0
 
 	local breathing = math.sin(now * 1.8)
 	local crouchFactor = math.clamp(crouchAmount / ACCROUPI_MAX, 0, 1)
 
-	-- Suivi de tête organique : léger retard + inclinaison naturelle (roll) selon vitesse de rotation et marche
 	local headAlpha = smooth(SOUPLESSE_TETE, dt)
-	local desiredPitch = rawPitch + scanPitch + breathing * 0.014 - crouchFactor * 0.05
-	local desiredYawLag = scanYaw * 0.58 - math.clamp(yawVelocity * 0.045, -0.22, 0.22)
+	local desiredPitch = rawPitch + scanPitch + breathing * 0.014 - crouchFactor * 0.05 - math.abs(shadowWave) * 0.06
+	local desiredYawLag = scanYaw * 0.58 - math.clamp(yawVelocity * 0.045, -0.22, 0.22) + shadowWave * 0.18 + lDanceWave * 0.14
 	local desiredRoll = math.cos(walkPhase) * 0.022 * walkAmount
 		- math.clamp(yawVelocity * 0.026, -0.14, 0.14)
 		+ scanYaw * 0.10
-		+ dabTilt
+		+ dabPulse * 0.35
 		+ flossWave * 0.10
 		+ danceWave * 0.08
+		+ orangeWave * 0.12
 
 	smoothHeadPitch += (desiredPitch - smoothHeadPitch) * headAlpha
 	smoothHeadYawLag += (desiredYawLag - smoothHeadYawLag) * headAlpha
 	smoothHeadRoll += (desiredRoll - smoothHeadRoll) * headAlpha
 
-	local bob = math.sin(walkPhase * 2) * 0.045 * walkAmount + breathing * 0.012 + bounceWave * 0.24 + math.abs(flossWave) * 0.08 + math.abs(danceWave) * 0.07
-	local totalLowerDrop = crouchAmount * 0.52 + seatAmount * ASSIS_HAUTEUR * 0.55 + bounceWave * 0.16
+	local bob = math.sin(walkPhase * 2) * 0.045 * walkAmount + breathing * 0.012 + bounceWave * 0.24 + math.abs(flossWave) * 0.08 + math.abs(danceWave) * 0.07 + math.abs(orangeWave) * 0.12 + math.abs(hypeWave) * 0.14
+	local totalLowerDrop = crouchAmount * 0.52 + seatAmount * ASSIS_HAUTEUR * 0.55 + bounceWave * 0.16 + math.abs(shadowWave) * 0.14
 	local eyes = root.Position + Vector3.new(0, eyeHeight - totalLowerDrop * scale + bob, 0)
-	local bodyYaw = yaw + scanYaw * 0.28 + flossWave * 0.28 + danceWave * 0.22
+	local bodyYaw = yaw + scanYaw * 0.28 + flossWave * 0.28 + danceWave * 0.22 + shadowWave * 0.24 + lDanceWave * 0.18 + hypeWave * 0.20
 	local body = CFrame.new(eyes) * CFrame.Angles(0, bodyYaw, 0)
 	local headCFrame = body * CFrame.Angles(smoothHeadPitch, smoothHeadYawLag, smoothHeadRoll)
 
-	local hipFlex = math.min(-crouchFactor * 0.95, -seatAmount * 1.48) - bounceWave * 0.24
-	local kneeFlex = math.max(crouchFactor * 1.58, seatAmount * 1.52) + bounceWave * 0.42
-	local stride = math.sin(walkPhase) * 0.35 * walkAmount * (1 - seatAmount * 0.85) + flossWave * 0.25 + danceWave * 0.22
+	local hipFlex = math.min(-crouchFactor * 0.95, -seatAmount * 1.48) - bounceWave * 0.24 - math.abs(shadowWave) * 0.18
+	local kneeFlex = math.max(crouchFactor * 1.58, seatAmount * 1.52) + bounceWave * 0.42 + math.abs(shadowWave) * 0.30
+	local stride = math.sin(walkPhase) * 0.35 * walkAmount * (1 - seatAmount * 0.85) + flossWave * 0.25 + danceWave * 0.22 + orangeWave * 0.32 + hypeWave * 0.26
 	if lowerTorsoRoot then
 		lowerTorsoRoot.Transform = CFrame.new(
-			(flossWave * 0.22 + danceWave * 0.16) * scale,
-			-(crouchFactor * 0.40 + seatAmount * 0.42 + bounceWave * 0.12) * scale,
+			(flossWave * 0.22 + danceWave * 0.16 + shadowWave * 0.18 + hypeWave * 0.20) * scale,
+			-(crouchFactor * 0.40 + seatAmount * 0.42 + bounceWave * 0.12 + math.abs(shadowWave) * 0.10) * scale,
 			-(crouchFactor * 0.11 + seatAmount * 0.14) * scale
 		)
 	end
 	if leftHip then
-		leftHip.Transform = CFrame.Angles(hipFlex + stride, 0, flossWave * 0.10)
+		leftHip.Transform = CFrame.Angles(hipFlex + stride, 0, flossWave * 0.10 + lDanceWave * 0.12)
 	end
 	if rightHip then
-		rightHip.Transform = CFrame.Angles(hipFlex - stride, 0, flossWave * 0.10)
+		rightHip.Transform = CFrame.Angles(hipFlex - stride, 0, flossWave * 0.10 - lDanceWave * 0.12)
 	end
 	if leftKnee then
 		leftKnee.Transform = CFrame.Angles(kneeFlex + math.max(0, -math.cos(walkPhase)) * 0.35 * walkAmount * (1 - seatAmount * 0.85), 0, 0)
 	end
 	if rightKnee then
-		rightKnee.Transform = CFrame.Angles(kneeFlex + math.max(0, -math.cos(walkPhase)) * 0.35 * walkAmount * (1 - seatAmount * 0.85), 0, 0)
+		rightKnee.Transform = CFrame.Angles(kneeFlex + math.max(0, math.cos(walkPhase)) * 0.35 * walkAmount * (1 - seatAmount * 0.85), 0, 0)
 	end
 
 	if waist and waist.Part0 then
-		local torsoLean = rawPitch * 0.08 + crouchFactor * 0.14 + seatAmount * 0.06 + math.sin(walkPhase) * 0.02 * walkAmount + bounceWave * 0.12
-		local torsoTwist = math.sin(walkPhase) * 0.05 * walkAmount - yawVelocity * 0.03 + scanYaw * 0.18 + flossWave * 0.42 + danceWave * 0.32
+		local torsoLean = rawPitch * 0.08 + crouchFactor * 0.14 + seatAmount * 0.06 + math.sin(walkPhase) * 0.02 * walkAmount + bounceWave * 0.12 + math.abs(shadowWave) * 0.10
+		local torsoTwist = math.sin(walkPhase) * 0.05 * walkAmount - yawVelocity * 0.03 + scanYaw * 0.18 + flossWave * 0.42 + danceWave * 0.32 + shadowWave * 0.28 + lDanceWave * 0.25
 		applyJointRotation(waist, body.Rotation * CFrame.Angles(torsoLean, torsoTwist, smoothHeadRoll * 0.45))
 	end
 
@@ -1348,7 +1439,8 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 		local gazeFollow = activeArm and (rawPitch * 0.32) or 0
 		local raise = arm.raise + 0.30 + asymOffset + crouchFactor * 0.12 + gazeFollow + bounceWave * 0.22
 		local spread = arm.spread + 0.14
-		local bendGoal = ((bending and activeArm) and 1 or 0) + 0.24
+		local bendGoal = ((bending and activeArm) and 1 or 0) + 0.26
+		local strikeBoost = 0
 
 		if bothRaising then
 			raise = math.max(raise, DEG_82 + asymOffset + rawPitch * 0.25 + math.sin(now * 2.2 + asymPhase) * 0.035)
@@ -1358,7 +1450,6 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 			raise = math.max(raise, DEG_82 + rawPitch * 0.25)
 		end
 
-		local strikeBoost = 0
 		if arm.strikeTimer > 0 then
 			local p = 1 - (arm.strikeTimer / DUREE_COUP)
 			local arc = math.sin(p * math.pi)
@@ -1368,65 +1459,113 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 			strikeBoost = arc * 0.45
 		end
 
-		if presetMode == "Hug" then
-			local hugPulse = math.sin(now * 3.5) * 0.12
-			raise = DEG_82 + hugPulse
-			spread = -0.35 + math.cos(now * 3.5) * 0.12
-			bendGoal = 0.85
-		elseif presetMode == "Wave" then
+		if presetMode == "ShadowBox" then
+			-- Enchaînement dynamique de jabs, crochets et garde mobile
+			local phase = now * 10.5 + ((arm == right) and math.pi or 0)
+			local punch = math.max(0, math.sin(phase))
+			local hookSwing = math.cos(phase) * 0.45
+			raise = DEG_88 + punch * 0.30 + hookSwing * 0.20
+			spread = -0.05 + punch * 0.28 + hookSwing * 0.35
+			bendGoal = 0.90 - punch * 0.78
+			strikeBoost = punch * 0.62
+		elseif presetMode == "TakeTheL" then
+			-- Mouvement de bras L en rythme avec balayage et pliage actif
+			local lSweep = math.sin(now * 6.2)
 			if arm == right then
-				local waveMotion = math.sin(now * 10.5) * 0.55
-				raise = DEG_142 + waveMotion * 0.35
-				spread = 0.55 + waveMotion * 0.75
-				bendGoal = 0.45
+				raise = DEG_95 + lSweep * 0.24
+				spread = 0.24 + math.cos(now * 6.2) * 0.22
+				bendGoal = 0.75 - lSweep * 0.25
 			else
-				raise = DEG_22 + breathing * 0.2
-				spread = 0.22
-				bendGoal = 0.25
+				raise = DEG_22 + math.abs(lSweep) * 0.42
+				spread = 0.22 + lSweep * 0.20
+				bendGoal = 0.30 + math.abs(lSweep) * 0.30
+			end
+		elseif presetMode == "OrangeJustice" then
+			-- Bras en balancier dynamique gauche/droite avec extension/repli
+			local side = (arm == right) and 1 or -1
+			local osc = math.sin(now * 8.6 + side * 1.1)
+			raise = DEG_82 + osc * 0.55
+			spread = 0.45 + osc * 0.55
+			bendGoal = 0.65 - osc * 0.35
+		elseif presetMode == "Hype" then
+			-- Grands mouvements alternés rapides
+			local dir = (arm == right) and 1 or -1
+			local osc = math.sin(now * 8.2 + ((arm == right) and 0 or math.pi * 0.65))
+			raise = DEG_68 + osc * 0.72 * dir
+			spread = 0.55 + math.cos(now * 8.2) * 0.65
+			bendGoal = 0.55 + math.abs(osc) * 0.35
+		elseif presetMode == "Hug" then
+			-- Ouverture puis fermeture vivante des bras
+			local hugSwing = math.sin(now * 4.5)
+			raise = DEG_82 + hugSwing * 0.25
+			spread = -0.15 + hugSwing * 0.55
+			bendGoal = 0.55 - hugSwing * 0.40
+		elseif presetMode == "Wave" then
+			-- Salutation / coucou dynamique avec balayage et poignet vivant
+			if arm == right then
+				local waveMotion = math.sin(now * 10.5)
+				raise = DEG_132 + waveMotion * 0.32
+				spread = 0.62 + waveMotion * 0.75
+				bendGoal = 0.52 - waveMotion * 0.22
+			else
+				local leftSwing = math.sin(now * 4.5) * 0.22
+				raise = DEG_22 + math.abs(leftSwing)
+				spread = 0.22 + leftSwing
+				bendGoal = 0.28 + math.abs(leftSwing) * 0.4
 			end
 		elseif presetMode == "Dab" then
+			-- Mouvement de dab dynamique avec balayage et repli
+			local sweep = math.sin(now * 6.0)
 			if arm == right then
-				raise = DEG_148
-				spread = -0.85
-				bendGoal = 0.05
+				raise = DEG_148 + sweep * 0.28
+				spread = -0.65 + sweep * 0.45
+				bendGoal = 0.25 - sweep * 0.20
 			else
-				raise = DEG_132
-				spread = -0.78
-				bendGoal = 1.0
+				raise = DEG_132 - sweep * 0.24
+				spread = -0.60 + sweep * 0.35
+				bendGoal = 0.85 + sweep * 0.15
 			end
 		elseif presetMode == "Floss" then
+			-- Balayage large d'avant en arrière et sur les côtés
 			local sideOsc = math.sin(flossPhase + ((arm == right) and 0 or math.pi))
-			raise = DEG_68 + sideOsc * 0.45
-			spread = 0.45 + sideOsc * 0.95
-			bendGoal = 0.55 - sideOsc * 0.35
+			local crossOsc = math.cos(flossPhase + ((arm == right) and 0 or math.pi))
+			raise = DEG_68 + crossOsc * 0.55
+			spread = 0.48 + sideOsc * 1.05
+			bendGoal = 0.55 - sideOsc * 0.40
 		elseif presetMode == "Bounce" then
-			raise = DEG_48 + bounceWave * 0.65
-			spread = 0.35 + math.sin(now * 7.5) * 0.22
-			bendGoal = 0.65 - bounceWave * 0.35
+			local beat = math.sin(now * 7.5)
+			raise = DEG_48 + bounceWave * 0.72 + beat * 0.22
+			spread = 0.35 + beat * 0.45
+			bendGoal = 0.65 - bounceWave * 0.40
 		elseif presetMode == "Clap" then
-			local clapPulse = math.abs(math.sin(now * 9.0))
-			raise = DEG_85 + clapPulse * 0.15
-			spread = -0.55 * clapPulse + 0.12
-			bendGoal = 0.75 - clapPulse * 0.25
+			-- Mouvement d'aller-retour marqué des mains
+			local clapSwing = math.sin(now * 9.5)
+			raise = DEG_85 + clapSwing * 0.24
+			spread = -0.25 + clapSwing * 0.65
+			bendGoal = 0.65 - clapSwing * 0.38
 		elseif presetMode == "Victory" then
-			local vicWave = math.sin(now * 5.0) * 0.15
-			raise = DEG_165 + vicWave
-			spread = 0.58 + vicWave
-			bendGoal = 0.12
+			-- Bras levés et animés en rythme
+			local vicWave = math.sin(now * 6.5)
+			raise = DEG_165 + vicWave * 0.25
+			spread = 0.58 + vicWave * 0.42
+			bendGoal = 0.25 - vicWave * 0.18
 		elseif presetMode == "Dance" then
 			local dir = (arm == right) and 1 or -1
-			local osc = math.sin(now * 6.8 + ((arm == right) and 0 or math.pi))
-			raise = DEG_95 + osc * 0.85 * dir
-			spread = 0.45 + math.cos(now * 6.8) * 0.55
-			bendGoal = 0.45 + math.abs(osc) * 0.4
+			local osc = math.sin(now * 7.2 + ((arm == right) and 0 or math.pi))
+			raise = DEG_95 + osc * 0.92 * dir
+			spread = 0.45 + math.cos(now * 7.2) * 0.68
+			bendGoal = 0.45 + math.abs(osc) * 0.42
 		elseif presetMode == "Flex" then
-			raise = DEG_112 + math.sin(now * 4.0) * 0.08
-			spread = 0.72
-			bendGoal = 0.95
+			-- Contraction / extension dynamique des bras
+			local flexOsc = math.sin(now * 5.2)
+			raise = DEG_112 + flexOsc * 0.28
+			spread = 0.68 + flexOsc * 0.35
+			bendGoal = 0.75 + flexOsc * 0.25
 		elseif presetMode == "Point" then
 			if arm == pointingArm then
-				raise = DEG_88 + rawPitch * 0.35
-				spread = 0.08
+				local pointPulse = math.sin(now * 5.0) * 0.08
+				raise = DEG_88 + rawPitch * 0.35 + pointPulse
+				spread = 0.08 + pointPulse
 				bendGoal = 0.05
 				strikeBoost = math.max(strikeBoost, 0.25)
 			else
@@ -1480,9 +1619,9 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 
 		local midPoint = shoulderPos:Lerp(targetHandPos, 0.52)
 		local poleOffset = body:VectorToWorldSpace(Vector3.new(
-			arm.side * (0.18 + bendFactor * 0.16),
+			arm.side * (0.20 + bendFactor * 0.18),
 			-(0.20 + bendFactor * 0.28) - strikeBoost * 0.12,
-			0.16 + bendFactor * 0.14 + strikeBoost * 0.18
+			0.16 + bendFactor * 0.16 + strikeBoost * 0.20
 		) * scale)
 		local elbowPos = midPoint + poleOffset
 
@@ -1496,9 +1635,18 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 			and (CFrame.lookAt(elbowPos, targetHandPos) * CFrame.Angles(HALF_PI, 0, 0)).Rotation
 			or upperRot
 
-		local targetElbowAngle = math.clamp(bendFactor * 1.25, 0, 1.6)
-		local targetWristPitch = -targetElbowAngle * 0.32 + rawPitch * 0.22 + strikeBoost * 0.25
-		local targetWristRoll = -arm.side * (0.15 + bendFactor * 0.18)
+		local emoteWrist = 0
+		if presetMode == "Wave" and arm == right then
+			emoteWrist = math.sin(now * 10.5) * 0.52
+		elseif presetMode == "ShadowBox" then
+			emoteWrist = math.sin(now * 10.5 + ((arm == right) and math.pi or 0)) * 0.30
+		elseif presetMode == "Dance" or presetMode == "Hype" or presetMode == "Floss" then
+			emoteWrist = math.sin(now * 8.0 + ((arm == right) and 0 or math.pi)) * 0.28
+		end
+
+		local targetElbowAngle = math.clamp(bendFactor * 1.32, 0, 1.65)
+		local targetWristPitch = -targetElbowAngle * 0.30 + rawPitch * 0.22 + strikeBoost * 0.28 + emoteWrist * 0.45
+		local targetWristRoll = -arm.side * (0.16 + bendFactor * 0.20) + emoteWrist
 
 		local limbAlpha = smooth(INERTIE_MEMBRE, dt)
 		arm.smoothElbowAngle += (targetElbowAngle - arm.smoothElbowAngle) * limbAlpha
@@ -1511,7 +1659,7 @@ table.insert(connections, RunService.PreSimulation:Connect(function(dt)
 
 		applyJointRotation(arm.joint, upperRot)
 		if arm.elbowJoint then
-			arm.elbowJoint.Transform = CFrame.Angles(arm.smoothElbowAngle, 0, -arm.side * bendFactor * 0.15)
+			arm.elbowJoint.Transform = CFrame.Angles(arm.smoothElbowAngle, 0, -arm.side * bendFactor * 0.16)
 		end
 		if arm.wristJoint then
 			arm.wristJoint.Transform = CFrame.Angles(arm.smoothWristPitch, 0, arm.smoothWristRoll)
